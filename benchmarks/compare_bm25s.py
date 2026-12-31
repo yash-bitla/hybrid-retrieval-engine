@@ -6,7 +6,7 @@
 uses queries that the comparison does not use, and it does not run bm25s.
 
 The conditions and the pass rule were fixed before the first run, in
-docs/superpowers/specs/2026-12-31-stage-1-bm25-design.md.
+docs/design/stage-1-bm25.md.
 """
 
 import os

@@ -124,7 +124,7 @@ Reranker latency was measured on the laptop GPU (Apple MPS).
 
 [bm25s](https://github.com/xhluca/bm25s) is a fast Python BM25 library. This comparison uses version 0.3.18 with its Numba backend, on 522,931 Quora documents and 1,000 queries, top 10, one thread. Both engines get the same terms and return document numbers, and tokenizing is not timed. Times are medians of five repetitions.
 
-The rule was fixed [before the first run](docs/superpowers/specs/2026-12-31-stage-1-bm25-design.md): with no filter, a random 10% filter and a random 1% filter, P50 must be at least 2 times faster than bm25s, P95 must not be worse, and every top 10 must be correct.
+The rule was fixed [before the first run](docs/design/stage-1-bm25.md): with no filter, a random 10% filter and a random 1% filter, P50 must be at least 2 times faster than bm25s, P95 must not be worse, and every top 10 must be correct.
 
 | Filter | Engine | P50 ms | P95 ms | P50 speedup | P95 speedup | Mean speedup, batch | Pass |
 |---|---|---:|---:|---:|---:|---:|---|

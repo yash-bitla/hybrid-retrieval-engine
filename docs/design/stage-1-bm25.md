@@ -146,7 +146,7 @@ If the baseline in step 1 already passes, do not build the window search for Quo
 
 ## Report
 
-`benchmarks/results/bm25s.json` and `bm25s.md` hold, for each data set, filter and engine: P50, P95 and mean with ranges, the correctness result, the build time, the index size, the share of postings read, the versions and the machine.
+`benchmarks/results/<dataset>-bm25s.json` and `.md` hold, for each data set, filter and engine: P50, P95 and mean with ranges, the correctness result, the build time, the index size, the share of postings read, the versions and the machine.
 
 ## Risks
 
