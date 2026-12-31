@@ -18,6 +18,7 @@ dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
 dense = ["sentence-transformers>=3"]
 bench = ["matplotlib>=3.8"]
 ann = ["faiss-cpu>=1.8"]
+compare = ["bm25s==0.3.18"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hybrid_retrieval"]
@@ -34,9 +35,10 @@ strict = true
 files = ["src", "tests", "benchmarks"]
 
 [[tool.mypy.overrides]]
-module = ["sentence_transformers", "torch", "torch.*", "matplotlib", "matplotlib.*", "numba", "faiss"]
+module = ["sentence_transformers", "torch", "torch.*", "matplotlib", "matplotlib.*", "numba", "faiss", "bm25s"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
