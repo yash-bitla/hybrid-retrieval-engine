@@ -5,6 +5,10 @@ import numpy.typing as npt
 from numba import njit
 
 BLOCK_SIZE = 128
+# Posting lists up to this length are read in full to get exact limits per window.
+SHORT_LIST = 2048
+# One lookup costs about as much as adding this many postings.
+LOOKUP_COST = 4
 
 
 @njit(cache=True)  # type: ignore[untyped-decorator]
@@ -78,6 +82,61 @@ def _best_first(
 
 
 @njit(cache=True)  # type: ignore[untyped-decorator]
+def _window_limits(
+    offsets: npt.NDArray[np.int64],
+    postings: npt.NDArray[np.int32],
+    impacts: npt.NDArray[np.float32],
+    block_offsets: npt.NDArray[np.int64],
+    block_last: npt.NDArray[np.int32],
+    block_max: npt.NDArray[np.float32],
+    terms: npt.NDArray[np.int64],
+    num_windows: int,
+    window: int,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """For each window and term: the largest possible impact, and where the postings are.
+
+    Returns (limits, start, stop). The postings of term i in window w are all inside
+    start[w, i]:stop[w, i], which can also hold postings of the windows next to it.
+    Short lists are read directly, which gives exact limits. Long lists use their blocks.
+    """
+    m = len(terms)
+    limits = np.zeros((num_windows, m), dtype=np.float64)
+    start = np.zeros((num_windows, m), dtype=np.int64)
+    stop = np.zeros((num_windows, m), dtype=np.int64)
+    for i in range(m):
+        t = terms[i]
+        lo, hi = offsets[t], offsets[t + 1]
+        if hi - lo <= SHORT_LIST:
+            for pos in range(lo, hi):
+                w = postings[pos] // window
+                if limits[w, i] == 0.0:
+                    start[w, i] = pos
+                stop[w, i] = pos + 1
+                limits[w, i] = max(limits[w, i], impacts[pos])
+            continue
+        first_doc = 0
+        for b in range(block_offsets[t], block_offsets[t + 1]):
+            pos = lo + (b - block_offsets[t]) * BLOCK_SIZE
+            last_doc = block_last[b]
+            for w in range(first_doc // window, last_doc // window + 1):
+                if limits[w, i] == 0.0:
+                    start[w, i] = pos
+                stop[w, i] = min(pos + BLOCK_SIZE, hi)
+                limits[w, i] = max(limits[w, i], block_max[b])
+            first_doc = last_doc + 1
+    return limits, start, stop
+
+
+@njit(cache=True)  # type: ignore[untyped-decorator]
+def _any(flags: npt.NDArray[np.bool_]) -> bool:
+    """Is any flag set? No early exit, so the compiler can use SIMD instructions."""
+    found = np.uint8(0)
+    for flag in flags:
+        found |= np.uint8(flag)
+    return bool(found)
+
+
+@njit(cache=True)  # type: ignore[untyped-decorator]
 def window_topk(
     offsets: npt.NDArray[np.int64],
     postings: npt.NDArray[np.int32],
@@ -91,119 +150,157 @@ def window_topk(
     num_docs: int,
     window: int,
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64], int]:
-    """Exact top-k, one window of documents at a time.
+    """Exact top-k, one window of documents at a time, the most promising window first.
 
-    Returns (doc indexes, scores, postings scored), best first.
+    Returns (doc indexes, scores, postings read), best first.
 
-    Let theta be the k-th best score so far. In each window, every term has an upper
-    bound: the largest impact of its blocks that overlap the window. If all bounds
-    together cannot beat theta, the window is skipped. If not, MaxScore splits the terms
-    of this window: the ones with the smallest bounds, whose sum cannot beat theta, are
-    non-essential. The others are added into a small array of scores, one term at a time.
-    Only documents in that array that can still beat theta are looked up in the
-    non-essential lists.
+    Let theta be the k-th best score so far. In each window, every term has a limit: the
+    most that it can add to a document there. Windows are visited from the largest sum of
+    limits to the smallest, so theta rises fast, and the search ends at the first window
+    whose sum is below theta.
 
-    Windows and the documents in them are visited in ascending order, so a later
-    document with a score equal to theta loses the tie, as in an exhaustive search.
+    In a window, MaxScore splits the terms. The ones with the smallest limits, whose sum
+    is below theta, are non-essential: a document that has only those cannot be a result.
+    The essential terms are added into a small array of scores, which gives the
+    candidates. Then each non-essential term is added, from the largest limit to the
+    smallest, and candidates that can no longer reach theta are dropped after each one.
+
+    Windows are not in document order, so ties are decided by the document index. A
+    document is dropped only when it is strictly below theta. The order of addition can
+    differ between windows. A float64 has 29 more bits than the float32 impacts, so
+    these sums normally do not round, and equal documents get equal scores.
+
     `allowed` holds one flag per document. An empty array means no filter.
     """
     m = len(terms)
-    cur = offsets[terms].copy()
-    end = offsets[terms + 1]
-    block = block_offsets[terms].copy()
-    block_end = block_offsets[terms + 1]
+    num_windows = (num_docs + window - 1) // window
+    limits, start, stop = _window_limits(
+        offsets, postings, impacts, block_offsets, block_last, block_max,
+        terms, num_windows, window,
+    )
+    totals = limits.sum(axis=1)
 
-    bound = np.zeros(m, dtype=np.float64)
     prefix = np.zeros(m, dtype=np.float64)
     order = np.arange(m)
     acc = np.zeros(window, dtype=np.float64)
+    touched = np.empty(window + 1, dtype=np.int64)
+    cand = np.empty(window + 1, dtype=np.int64)
 
     top_scores = np.full(k, -np.inf)
     top_docs = np.full(k, -1, dtype=np.int32)
     size = 0
     worst = 0
-    theta = -np.inf
+    theta = 0.0
     scored = 0
 
-    for lo in range(0, num_docs, window):
+    for w in np.argsort(-totals):
+        if totals[w] < theta or totals[w] == 0.0:
+            break
+        lo = w * window
         hi = min(lo + window, num_docs)
-        if len(allowed) > 0 and not allowed[lo:hi].any():
+        if len(allowed) > 0 and not _any(allowed[lo:hi]):
             continue
 
-        total = 0.0
-        for i in range(m):
-            while block[i] < block_end[i] and block_last[block[i]] < lo:
-                block[i] += 1
-            best = 0.0
-            b = block[i]
-            while b < block_end[i]:
-                best = max(best, block_max[b])
-                if block_last[b] >= hi - 1:
-                    break
-                b += 1
-            bound[i] = best
-            total += best
-        if total <= theta or total == 0.0:
-            continue
-
-        # Insertion sort by bound. The order changes little from one window to the next.
+        # Insertion sort of the terms by their limit in this window.
+        limit = limits[w]
         for a in range(1, m):
-            term = order[a]
+            term = int(order[a])
             j = a - 1
-            while j >= 0 and bound[order[j]] > bound[term]:
+            while j >= 0 and limit[order[j]] > limit[term]:
                 order[j + 1] = order[j]
                 j -= 1
             order[j + 1] = term
         running = 0.0
         first = 0
         for a in range(m):
-            running += bound[order[a]]
+            running += limit[order[a]]
             prefix[a] = running
-            if running <= theta:
+            if running < theta:
                 first = a + 1
 
+        # Essential terms. `touched` collects each slot when its score leaves 0.
+        num_touched = 0
         for a in range(first, m):
             i = order[a]
-            pos = _seek(postings, cur[i], end[i], lo)
-            start = pos
-            stop = end[i]
-            while pos < stop and postings[pos] < hi:
-                acc[postings[pos] - lo] += impacts[pos]
+            if limit[i] == 0.0:
+                continue
+            pos = _seek(postings, start[w, i], stop[w, i], lo)
+            begin, last = pos, stop[w, i]
+            while pos < last and postings[pos] < hi:
+                slot = postings[pos] - lo
+                touched[num_touched] = slot
+                num_touched += acc[slot] == 0.0
+                acc[slot] += impacts[pos]
                 pos += 1
-            cur[i] = pos
-            scored += pos - start
+            scored += pos - begin
 
         rest = prefix[first - 1] if first > 0 else 0.0
-        for slot in range(hi - lo):
-            score = acc[slot]
-            if score == 0.0:
-                continue
-            acc[slot] = 0.0
-            if score + rest <= theta:
-                continue
-            doc = lo + slot
-            if len(allowed) > 0 and not allowed[doc]:
-                continue
-            alive = True
-            for a in range(first - 1, -1, -1):
-                if score + prefix[a] <= theta:
-                    alive = False
-                    break
-                i = order[a]
-                cur[i] = _seek(postings, cur[i], end[i], doc)
-                if cur[i] < end[i] and postings[cur[i]] == doc:
-                    score += impacts[cur[i]]
-                    scored += 1
-            if not alive or score <= theta:
-                continue
+        n = 0
+        if len(allowed) > 0:
+            for j in range(num_touched):
+                slot = touched[j]
+                cand[n] = slot
+                n += (acc[slot] + rest >= theta) & allowed[lo + slot]
+        else:
+            for j in range(num_touched):
+                slot = touched[j]
+                cand[n] = slot
+                n += acc[slot] + rest >= theta
+
+        dirty = False  # does `acc` have scores in slots that are not in `touched`?
+        for a in range(first - 1, -1, -1):
+            if n == 0:
+                break
+            i = order[a]
+            if limit[i] == 0.0:
+                break
+            pos = _seek(postings, start[w, i], stop[w, i], lo)
+            begin, last = pos, stop[w, i]
+            if n * LOOKUP_COST > last - pos:
+                # Many candidates: adding the whole list is cheaper than the lookups.
+                while pos < last and postings[pos] < hi:
+                    acc[postings[pos] - lo] += impacts[pos]
+                    pos += 1
+                scored += pos - begin
+                dirty = True
+            else:
+                previous = -1
+                for j in range(n):
+                    slot = cand[j]
+                    if slot < previous:  # candidates are ascending within each term only
+                        pos = begin
+                    previous = slot
+                    pos = _seek(postings, pos, last, lo + slot)
+                    if pos < last and postings[pos] == lo + slot:
+                        acc[slot] += impacts[pos]
+                        scored += 1
+            rest = prefix[a - 1] if a > 0 else 0.0
+            kept = 0
+            for j in range(n):
+                slot = cand[j]
+                cand[kept] = slot
+                kept += acc[slot] + rest >= theta
+            n = kept
+
+        for j in range(n):
+            score = acc[cand[j]]
+            doc = lo + cand[j]
             if size < k:
                 top_scores[size], top_docs[size] = score, doc
                 size += 1
-            else:
+            elif score > theta or (score == theta and doc < top_docs[worst]):
                 top_scores[worst], top_docs[worst] = score, doc
+            else:
+                continue
             if size == k:
                 worst = _worst(top_scores, top_docs)
                 theta = top_scores[worst]
+
+        if dirty:
+            acc[:] = 0.0
+        else:
+            for j in range(num_touched):
+                acc[touched[j]] = 0.0
 
     docs, scores = _best_first(top_docs[:size], top_scores[:size])
     return docs, scores, scored
