@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from hybrid_retrieval.beir import download, load
+from hybrid_retrieval.beir import download, load, load_queries, stream_corpus
 
 
 def write_dataset(root: Path) -> Path:
@@ -40,3 +40,15 @@ def test_download_skips_when_dataset_is_on_disk(tmp_path: Path) -> None:
     path = write_dataset(tmp_path)
     # No network call happens, because the target directory exists.
     assert download("tiny", tmp_path) == path
+
+
+def test_stream_corpus_gives_the_same_texts_as_load(tmp_path: Path) -> None:
+    path = write_dataset(tmp_path)
+    assert dict(stream_corpus(path)) == load(path).corpus
+
+
+def test_load_queries_reads_the_given_split(tmp_path: Path) -> None:
+    path = write_dataset(tmp_path)
+    (path / "qrels" / "dev.tsv").write_text("query-id\tcorpus-id\tscore\nq2\td1\t1\n")
+    assert load_queries(path, "dev") == {"q2": "a query with no judgment in the test split"}
+    assert load_queries(path, "test") == {"q1": "what are cats"}
