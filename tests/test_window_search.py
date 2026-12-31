@@ -4,7 +4,7 @@ import pytest
 from corpora import assert_same_top_k, random_corpus, random_queries
 from hybrid_retrieval import BM25Index
 from hybrid_retrieval.bm25 import Method
-from hybrid_retrieval.window import SHORT_LIST, build_blocks
+from hybrid_retrieval.window_search import SHORT_LIST, build_blocks
 
 
 @pytest.fixture(scope="module")

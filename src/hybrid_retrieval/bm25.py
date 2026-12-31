@@ -5,9 +5,9 @@ from typing import Literal, get_args
 import numpy as np
 import numpy.typing as npt
 
-from hybrid_retrieval.pruning import daat_topk
+from hybrid_retrieval.maxscore import daat_topk
 from hybrid_retrieval.tokenizer import tokenize
-from hybrid_retrieval.window import allowed_topk, build_blocks, window_topk
+from hybrid_retrieval.window_search import allowed_topk, build_blocks, window_topk
 
 Method = Literal["exhaustive", "daat", "maxscore", "window_scan", "allowed_scan", "window"]
 Mask = npt.NDArray[np.bool_]
