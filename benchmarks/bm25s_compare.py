@@ -188,12 +188,15 @@ def main() -> None:
     def our_search(method: Method) -> Search:
         return lambda i, name: index.search_terms(our_terms[i], K, method, filters[name])
 
-    engines: dict[str, Search] = {"bm25s": rival_search}
-    engines |= {m: our_search(m) for m in args.methods}
+    all_engines: dict[str, Search] = {"bm25s": rival_search}
+    all_engines |= {m: our_search(m) for m in args.methods}
     print(f"{args.dataset}: {n:,} documents, {len(queries)} queries of {len(asked)}", flush=True)
 
     rows = []
     for name, mask in filters.items():
+        # "allowed_scan" exists only with a filter.
+        engines = {e: s for e, s in all_engines.items() if mask is not None or e != "allowed_scan"}
+
         # Correctness, which is also the untimed first run that compiles the code.
         wrong = dict.fromkeys(engines, 0)
         scored = dict.fromkeys(engines, 0)
