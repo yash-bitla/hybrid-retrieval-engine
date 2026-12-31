@@ -2,6 +2,9 @@
 
     python -m benchmarks.bm25s_compare --dataset quora --methods maxscore
 
+`--tune` prints the times that WINDOW and PATH_RATIO in BM25Index are chosen from. It
+uses queries that the comparison does not use, and it does not run bm25s.
+
 The conditions and the pass rule were fixed before the first run, in
 docs/superpowers/specs/2026-12-31-stage-1-bm25-design.md.
 """
@@ -97,12 +100,50 @@ def summarize(passes: list[npt.NDArray[np.float64]]) -> dict[str, float]:
     return out
 
 
+def tune(index: BM25Index, queries: list[str]) -> None:
+    terms = [index.term_ids(q) for q in queries]
+    postings = np.array([index.num_postings(q) for q in queries])
+    lengths = np.array([len(t) for t in terms])
+
+    def fastest(method: Method, mask: Mask | None) -> npt.NDArray[np.float64]:
+        def search(i: int, _: str) -> Result:
+            return index.search_terms(terms[i], K, method, mask)
+
+        one_pass(search, len(terms), "")
+        passes = [one_pass(search, len(terms), "") for _ in range(3)]
+        return np.asarray(np.min(passes, axis=0))
+
+    def show(label: str, ms: npt.NDArray[np.float64]) -> None:
+        p50, p95 = np.percentile(ms, [50, 95])
+        print(f"{label}: P50 {p50:.3f} P95 {p95:.3f} mean {ms.mean():.3f}", flush=True)
+
+    masks = {s: np.random.default_rng(1).random(len(index)) < s for s in [0.1, 0.03, 0.01, 0.003]}
+    default = index.WINDOW
+    for window in [1024, 2048, 4096, 8192, 16384]:
+        index.WINDOW = window
+        show(f"window {window}, no filter", fastest("window_scan", None))
+        show(f"window {window}, random 10%", fastest("window_scan", masks[0.1]))
+    index.WINDOW = default
+
+    ratios, window_ms, allowed_ms = [], [], []
+    for share, mask in masks.items():
+        window_ms.append(fastest("window_scan", mask))
+        allowed_ms.append(fastest("allowed_scan", mask))
+        ratios.append(mask.sum() * lengths / postings)
+        show(f"window_scan, random {share:.1%}", window_ms[-1])
+        show(f"allowed_scan, random {share:.1%}", allowed_ms[-1])
+    ratio, by_window, by_allowed = map(np.concatenate, (ratios, window_ms, allowed_ms))
+    for limit in [0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, np.inf]:
+        show(f"PATH_RATIO {limit}, all filters", np.where(ratio < limit, by_allowed, by_window))
+
+
 def main() -> None:
     import bm25s
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", default="quora")
     parser.add_argument("--methods", nargs="+", choices=get_args(Method), default=["maxscore"])
+    parser.add_argument("--tune", action="store_true")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmarks" / "results")
     args = parser.parse_args()
@@ -115,6 +156,10 @@ def main() -> None:
     index = BM25Index(list(dataset.corpus), texts, k1=K1, b=B)
     our_build_s = time.perf_counter() - start
     our_bytes = sum(v.nbytes for v in vars(index).values() if isinstance(v, np.ndarray))
+
+    if args.tune:
+        tune(index, list(dataset.queries.values())[MAX_QUERIES : MAX_QUERIES + 500])
+        return
 
     start = time.perf_counter()
     rival = bm25s.BM25(k1=K1, b=B, method="lucene", backend="numba")
