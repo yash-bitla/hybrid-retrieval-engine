@@ -33,9 +33,9 @@ class BM25Index:
     """
 
     # Documents per window in the "window_scan" search.
-    WINDOW = 4096
+    WINDOW = 8192
     # "window" uses "allowed_scan" when allowed documents x terms < PATH_RATIO x postings.
-    PATH_RATIO = 0.1
+    PATH_RATIO = 0.15
 
     def __init__(
         self,
