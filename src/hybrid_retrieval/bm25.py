@@ -133,7 +133,8 @@ class BM25Index:
         documents that cannot reach it.
         "window_scan" is MaxScore on windows of documents, with limits per block of postings.
         "allowed_scan" looks up each allowed document, and needs a filter.
-        "window" is the fast choice: it selects one of the last two for each query.
+        "window" selects one of the last two for each query. It is the fast choice for a
+        small k, such as 10. Its cost grows with k, so use "exhaustive" for a k in the thousands.
 
         `allowed` is an optional filter: one flag per document, in index order. Only
         documents whose flag is True can be returned.

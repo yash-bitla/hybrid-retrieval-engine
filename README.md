@@ -8,7 +8,7 @@ The common advice is "add hybrid search and a reranker". This project tests each
 - **Rank fusion (RRF) is not better than dense alone.** It is equal on one dataset and significantly worse on the other.
 - **Weighted fusion with a tuned weight is better than dense**, on both datasets, by a small margin (0.02 and 0.01).
 - **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: 28 to 240 times the latency for no significant gain.
-- **The BM25 search is 2.1 to 3.0 times faster than bm25s** (P50, 522,931 documents, top 10), with the same results, with and without a random filter. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
+- **The BM25 search is 2.1 to 3.0 times faster than bm25s** (P50, 522,931 documents, top 10), with the same top 10 scores, with and without a random filter. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
 - **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but its slow queries (P95) are slower than those of bm25s.
 - **Approximate search (HNSW) is not worth it at 57,000 documents.** It makes the vector search 4.5 times faster and the whole query 13% faster, because the query encoder dominates.
 
@@ -141,10 +141,11 @@ The rule was fixed [before the first run](docs/superpowers/specs/2026-12-31-stag
 |  | MaxScore | 3.529 | 8.577 | 0.20 | 0.11 | 0.18 |  |
 |  | **window search** | 0.144 | 0.210 | 5.02 | 4.47 | 4.82 |  |
 
-- **The window search passes for all three filters.** P50 is 3.03, 2.57 and 2.08 times faster than bm25s. Every result of both engines was correct.
+- **The window search passes for all three filters.** P50 is 3.03, 2.57 and 2.08 times faster than bm25s. Every top 10 of both engines had the correct scores. Where documents tie for the last place, the engines can return different ones.
 - **The 1% result is close to the limit.** The batch column compares means and sends all queries to bm25s in one call, which removes its cost for each call. At 1% the window search is then 1.94 times faster, which is less than 2.
-- **The gain is smaller for slow queries.** P95 is 1.52 to 1.72 times faster. Those queries have many common words, so less work can be skipped.
+- **The gain is smaller for slow queries.** P95 is 1.52 to 1.72 times faster.
 - **Plain MaxScore fails the rule.** With no filter its P50 is 1.35 times faster than bm25s, but its P95 is 2.8 to 4.4 times slower across the three filters. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
+- **The index is slightly larger.** Its arrays take 48.7 MB, against 46.6 MB for bm25s. It builds in 2.3 s, against 4.9 s.
 - **bm25s applies a filter after it has scored every document.** The window search skips windows with no allowed document, so a filter on one continuous block of documents gives the largest gain, 5.02 times. That case was not part of the rule.
 
 The search divides the documents into windows of 8,192. Each term has a limit in each window: the most that it can add to a score there. Windows are visited from the highest sum of limits to the lowest, and the search stops when no window that is left can change the top 10. For a small filter, it looks up only the allowed documents. The window size and the switch between the two paths were tuned on 500 other queries.
@@ -211,7 +212,7 @@ from hybrid_retrieval import BM25Index
 
 index = BM25Index(["d1", "d2"], ["the cat sat on the mat", "the dog chased the cat"])
 index.search("cat", k=10)                      # [("d2", ...), ("d1", ...)]
-index.search("cat", k=10, method="window")     # the same result, faster on large collections
+index.search("cat", k=10, method="window")     # the same scores, faster on large collections
 index.search("cat", k=10, method="window", allowed=np.array([True, False]))  # only d1 is allowed
 ```
 
@@ -220,6 +221,7 @@ index.search("cat", k=10, method="window", allowed=np.array([True, False]))  # o
 - Two quality datasets and one dense model. Reranking was measured on SciFact only.
 - All latency is from one laptop, single thread. Absolute numbers do not transfer to a server. Ratios and growth rates are the claims.
 - The bm25s comparison is on one collection of short texts, with k = 10. It says nothing about Lucene, Tantivy or PISA.
+- The window search is made for a small k. It scans its whole result list after each new entry, so the gain shrinks as k grows, and it is a poor choice for k in the hundreds or more.
 - The filters in that comparison are random or one block. Real filters are related to the text of the documents, and they were not tested.
 - The tokenizer has no stemming and no stopword removal.
 - The significance tests are not corrected for multiple comparisons.

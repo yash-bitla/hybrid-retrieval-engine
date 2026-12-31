@@ -1,6 +1,6 @@
 # Stage 1 design: BM25 search that is faster than bm25s, with filters
 
-Date: 2026-12-31. Status: draft, waits for approval.
+Date: 2026-12-31. Status: approved 2026-12-31, built, passed on Quora.
 
 ## Intent
 
