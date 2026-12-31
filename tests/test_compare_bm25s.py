@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from benchmarks.bm25s_compare import correct, make_filters, verdict
+from benchmarks.compare_bm25s import correct, make_filters, verdict
 
 
 def test_filters() -> None:

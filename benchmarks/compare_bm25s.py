@@ -1,6 +1,6 @@
 """Compare this repo's BM25 search with bm25s, on one thread, with and without filters.
 
-    python -m benchmarks.bm25s_compare --dataset quora --methods maxscore
+    python -m benchmarks.compare_bm25s --dataset quora --methods maxscore
 
 `--tune` prints the times that WINDOW and PATH_RATIO in BM25Index are chosen from. It
 uses queries that the comparison does not use, and it does not run bm25s.
@@ -284,8 +284,8 @@ def main() -> None:
         "rows": rows,
     }
     print(json.dumps({k: v for k, v in payload.items() if k != "rows"}))
-    (args.out_dir / "bm25s.json").write_text(json.dumps(payload, indent=2) + "\n")
-    (args.out_dir / "bm25s.md").write_text(table + "\n")
+    (args.out_dir / f"{args.dataset}-bm25s.json").write_text(json.dumps(payload, indent=2) + "\n")
+    (args.out_dir / f"{args.dataset}-bm25s.md").write_text(table + "\n")
 
 
 if __name__ == "__main__":

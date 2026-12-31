@@ -239,7 +239,7 @@ python -m benchmarks.rerank --dataset scifact   # about 35 minutes on a laptop G
 python -m benchmarks.plot --dataset scifact
 python -m benchmarks.pruning --datasets scifact fiqa quora
 python -m benchmarks.ann --dataset fiqa
-python -m benchmarks.bm25s_compare --dataset quora --methods maxscore window_scan allowed_scan window   # about 3 minutes
+python -m benchmarks.compare_bm25s --dataset quora --methods maxscore window_scan allowed_scan window   # about 3 minutes
 ```
 
 ## Development
