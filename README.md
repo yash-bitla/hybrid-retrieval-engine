@@ -8,7 +8,8 @@ The common advice is "add hybrid search and a reranker". This project tests each
 - **Rank fusion (RRF) is not better than dense alone.** It is equal on one dataset and significantly worse on the other.
 - **Weighted fusion with a tuned weight is better than dense**, on both datasets, by a small margin (0.02 and 0.01).
 - **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: 28 to 240 times the latency for no significant gain.
-- **MaxScore pruning returns the same BM25 results 2.5 to 9.6 times faster** (P50, top 10), and the gain grows with corpus size.
+- **The BM25 search is 2.1 to 3.0 times faster than bm25s** (P50, 522,931 documents, top 10), with the same results, with and without a random filter. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
+- **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but it loses to bm25s.
 - **Approximate search (HNSW) is not worth it at 57,000 documents.** It makes the vector search 4.5 times faster and the whole query 13% faster, because the query encoder dominates.
 
 ![nDCG@10 against P95 latency for two rerankers at four depths. Both lines fall as depth grows, and only one point is above the first-stage line.](benchmarks/results/scifact-rerank.png)
@@ -50,7 +51,7 @@ Two [BEIR](https://github.com/beir-cellar/beir) datasets for quality, and a thir
 |---|---|---:|---:|---|
 | SciFact | Scientific claims against paper abstracts | 5,183 | 300 | Quality, reranking, pruning |
 | FiQA | Finance questions against forum answers | 57,638 | 648 | Quality, pruning, approximate search |
-| Quora | Duplicate questions | 522,931 | 1,000 (of 10,000) | Pruning only |
+| Quora | Duplicate questions | 522,931 | 1,000 (of 10,000) | Pruning, bm25s comparison |
 
 ## First-stage retrieval
 
@@ -119,6 +120,35 @@ Reranker latency was measured on the laptop GPU (Apple MPS).
 
 ## Speed
 
+### BM25: against bm25s
+
+[bm25s](https://github.com/xhluca/bm25s) is a fast Python BM25 library. This comparison uses version 0.3.18 with its Numba backend, on 522,931 Quora documents and 1,000 queries, top 10, one thread. Both engines get the same terms and return document numbers, and tokenizing is not timed. Times are medians of five repetitions.
+
+The rule was fixed [before the first run](docs/superpowers/specs/2026-12-31-stage-1-bm25-design.md): with no filter, a random 10% filter and a random 1% filter, P50 must be at least 2 times faster than bm25s, P95 must not be worse, and every top 10 must be correct.
+
+| Filter | Engine | P50 ms | P95 ms | P50 speedup | P95 speedup | Mean speedup, batch | Pass |
+|---|---|---:|---:|---:|---:|---:|---|
+| none | bm25s | 0.578 | 0.790 | | | |  |
+|  | MaxScore | 0.428 | 2.505 | 1.35 | 0.32 | 0.75 | no |
+|  | **window search** | 0.191 | 0.460 | 3.03 | 1.72 | 2.61 | yes |
+| random 10% | bm25s | 0.720 | 0.939 | | | |  |
+|  | MaxScore | 0.532 | 2.669 | 1.35 | 0.35 | 0.84 | no |
+|  | **window search** | 0.280 | 0.619 | 2.57 | 1.52 | 2.22 | yes |
+| random 1% | bm25s | 0.734 | 0.944 | | | |  |
+|  | MaxScore | 1.106 | 4.139 | 0.66 | 0.23 | 0.48 | no |
+|  | **window search** | 0.353 | 0.594 | 2.08 | 1.59 | 1.94 | yes |
+| one block, 1% | bm25s | 0.721 | 0.939 | | | |  |
+|  | MaxScore | 3.529 | 8.577 | 0.20 | 0.11 | 0.18 |  |
+|  | **window search** | 0.144 | 0.210 | 5.02 | 4.47 | 4.82 |  |
+
+- **The window search passes for all three filters.** P50 is 3.03, 2.57 and 2.08 times faster than bm25s. Every result of both engines was correct.
+- **The 1% result is close to the limit.** The batch column compares means and sends all queries to bm25s in one call, which removes its cost for each call. At 1% the window search is then 1.94 times faster, which is less than 2.
+- **The gain is smaller for slow queries.** P95 is 1.52 to 1.72 times faster. Those queries have many common words, so less work can be skipped.
+- **Plain MaxScore loses to bm25s.** Its P95 is 2.9 to 4.4 times slower in the three cases above. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
+- **bm25s applies a filter after it has scored every document.** The window search skips windows with no allowed document, so a filter on one continuous block of documents gives the largest gain, 5.02 times. That case was not part of the rule.
+
+The search divides the documents into windows of 8,192. Each term has a limit in each window: the most that it can add to a score there. Windows are visited from the highest sum of limits to the lowest, and the search stops when no window that is left can change the top 10. For a small filter, it looks up only the allowed documents. The window size and the switch between the two paths were tuned on 500 other queries.
+
 ### BM25: MaxScore pruning
 
 A plain BM25 search reads every posting of every query term. MaxScore keeps the largest score that each term can add to any document. When a common word such as "the" cannot lift a document into the current top k by itself, the search stops walking that word's list and only looks documents up in it. The top k is the same as the exhaustive search's: it matched on 100% of the queries of all three datasets.
@@ -165,6 +195,7 @@ The full sweep (two values of M, six of efSearch) is in [`fiqa-ann.md`](benchmar
 
 - **`BM25Index`** is an inverted index stored as three flat arrays (posting offsets, document indexes, impacts). The BM25 formula is fully evaluated at build time, so a query only adds stored impacts. The tests check every score against a brute-force implementation of the formula.
 - **`daat_topk`** is the document-at-a-time search with MaxScore, compiled with Numba. The tests check that it returns the exhaustive top k for 50 random queries at k = 1, 10 and 100.
+- **`window_topk`** and **`allowed_topk`** are the two paths of `method="window"`: MaxScore on windows of documents, and a lookup of each allowed document. The tests check both against brute force for many filters, values of k and window sizes.
 - **`DenseIndex`** is exact cosine search: one matrix-vector product over all document embeddings. **`HnswIndex`** is the approximate version, a thin wrapper over FAISS.
 - **`rrf`** and **`weighted`** fuse rankings. RRF uses ranks only. `weighted` rescales each retriever's scores to [0, 1] and takes a weighted sum.
 - **`Reranker`** rescores the top `depth` candidates of any retriever with an injected scoring function. Candidates below `depth` keep their first-stage order.
@@ -174,17 +205,22 @@ The full sweep (two values of M, six of efSearch) is in [`fiqa-ann.md`](benchmar
 Models are injected as plain functions, so the library imports no model code and the tests need no downloads.
 
 ```python
+import numpy as np
+
 from hybrid_retrieval import BM25Index
 
 index = BM25Index(["d1", "d2"], ["the cat sat on the mat", "the dog chased the cat"])
 index.search("cat", k=10)                      # [("d2", ...), ("d1", ...)]
-index.search("cat", k=10, method="maxscore")   # the same result, with pruning
+index.search("cat", k=10, method="window")     # the same result, faster on large collections
+index.search("cat", k=10, method="window", allowed=np.array([True, False]))  # only d1 is allowed
 ```
 
 ## Limits
 
 - Two quality datasets and one dense model. Reranking was measured on SciFact only.
 - All latency is from one laptop, single thread. Absolute numbers do not transfer to a server. Ratios and growth rates are the claims.
+- The bm25s comparison is on one collection of short texts, with k = 10. It says nothing about Lucene, Tantivy or PISA.
+- The filters in that comparison are random or one block. Real filters are related to the text of the documents, and they were not tested.
 - The tokenizer has no stemming and no stopword removal.
 - The significance tests are not corrected for multiple comparisons.
 - The index is built in memory and is not persisted.
@@ -193,7 +229,7 @@ index.search("cat", k=10, method="maxscore")   # the same result, with pruning
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,dense,ann,bench]"
+pip install -e ".[dev,dense,ann,bench,compare]"
 
 python -m benchmarks.run --dataset scifact      # first-stage tables
 python -m benchmarks.run --dataset fiqa         # about 5 minutes to embed the corpus
@@ -201,6 +237,7 @@ python -m benchmarks.rerank --dataset scifact   # about 35 minutes on a laptop G
 python -m benchmarks.plot --dataset scifact
 python -m benchmarks.pruning --datasets scifact fiqa quora
 python -m benchmarks.ann --dataset fiqa
+python -m benchmarks.bm25s_compare --dataset quora --methods maxscore window_scan allowed_scan window   # about 3 minutes
 ```
 
 ## Development
