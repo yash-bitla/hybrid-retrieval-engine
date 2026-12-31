@@ -4,7 +4,7 @@ import pytest
 from corpora import assert_same_top_k, random_corpus, random_queries
 from hybrid_retrieval import BM25Index
 from hybrid_retrieval.bm25 import Method
-from hybrid_retrieval.window import build_blocks
+from hybrid_retrieval.window import SHORT_LIST, build_blocks
 
 
 @pytest.fixture(scope="module")
@@ -112,3 +112,42 @@ def test_path_choice(corpus_index: BM25Index, monkeypatch: pytest.MonkeyPatch) -
     assert work("window") == work("allowed_scan")
     # Without a filter there is only one path.
     assert_same_top_k(corpus_index, query, 10, "window")
+
+
+@pytest.fixture(scope="module")
+def long_list_index() -> BM25Index:
+    """Lists longer than SHORT_LIST, whose limits come from blocks and not from postings."""
+    rng = np.random.default_rng(7)
+    n = 12_000
+    # "c0" is in one continuous part of the collection only. The rest are spread out.
+    present = {f"c{i}": rng.random(n) < p for i, p in enumerate([0.9, 0.7, 0.4, 0.25, 0.01])}
+    present["c0"][:4_000] = False
+    present["c0"][8_000:] = False
+    counts = rng.integers(1, 6, size=(n, len(present)))
+    texts = [
+        " ".join(
+            [w for j, w in enumerate(present) if present[w][i] for _ in range(counts[i, j])]
+            + ["pad"] * int(rng.integers(0, 20))
+        )
+        for i in range(n)
+    ]
+    index = BM25Index([str(i) for i in range(n)], texts)
+    lengths = [index.num_postings(w) for w in present]
+    assert min(lengths[:4]) > SHORT_LIST > lengths[4]
+    return index
+
+
+@pytest.mark.parametrize("window", [100, 1024, 8192])
+@pytest.mark.parametrize("share", [None, 0.1, 0.01])
+def test_long_lists_match_truth(
+    long_list_index: BM25Index, monkeypatch: pytest.MonkeyPatch, window: int, share: float | None
+) -> None:
+    monkeypatch.setattr(long_list_index, "WINDOW", window)
+    allowed = None
+    if share is not None:
+        allowed = np.random.default_rng(0).random(len(long_list_index)) < share
+    methods: list[Method] = ["window_scan"] if allowed is None else ["window_scan", "allowed_scan"]
+    for query in ["c0", "c1 c2", "c0 c3", "c0 c1 c2 c3", "c1 c4", "c0 c1 c2 c3 c4 pad"]:
+        for k in [1, 10, 100]:
+            for method in methods:
+                assert_same_top_k(long_list_index, query, k, method, allowed)
