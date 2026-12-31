@@ -92,7 +92,8 @@ def main() -> None:
     def exact_search(q: Embeddings) -> np.ndarray:
         sims = docs @ q
         top = np.argpartition(-sims, K - 1)[:K]
-        return top[np.argsort(-sims[top])]
+        ranked: np.ndarray = top[np.argsort(-sims[top])]
+        return ranked
 
     def hnsw_search(index: HnswIndex, q: Embeddings) -> np.ndarray:
         row: np.ndarray = index.search_vectors(q[None], K)[0][0]
