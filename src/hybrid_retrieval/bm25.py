@@ -7,8 +7,9 @@ import numpy.typing as npt
 
 from hybrid_retrieval.pruning import daat_topk
 from hybrid_retrieval.tokenizer import tokenize
+from hybrid_retrieval.window import build_blocks, window_topk
 
-Method = Literal["exhaustive", "daat", "maxscore"]
+Method = Literal["exhaustive", "daat", "maxscore", "window_scan"]
 Mask = npt.NDArray[np.bool_]
 
 _NO_FILTER: Mask = np.zeros(0, dtype=np.bool_)
@@ -29,6 +30,9 @@ class BM25Index:
     `max_impact[t]` is the largest impact in that slice: the most that term t can add
     to any document's score. MaxScore pruning uses it to skip documents.
     """
+
+    # Documents per window in the "window_scan" search.
+    WINDOW = 4096
 
     def __init__(
         self,
@@ -75,7 +79,10 @@ class BM25Index:
             if len(dfs)
             else np.zeros(0, dtype=np.float32)
         )
-        # Postings read by the last "daat" or "maxscore" search, for measuring pruning.
+        self._block_offsets, self._block_last, self._block_max = build_blocks(
+            self._offsets, self._postings, self._impacts
+        )
+        # Postings read by the last compiled search, for measuring pruning.
         self.last_postings_scored = 0
 
     def __len__(self) -> int:
@@ -121,6 +128,7 @@ class BM25Index:
         "daat" scores every posting in compiled code, one document at a time.
         "maxscore" is "daat" plus MaxScore pruning: it returns the same top k but skips
         documents that cannot reach it.
+        "window_scan" is MaxScore on windows of documents, with limits per block of postings.
 
         `allowed` is an optional filter: one flag per document, in index order. Only
         documents whose flag is True can be returned.
@@ -162,6 +170,14 @@ class BM25Index:
             # Sort by score descending, then by doc index so ties are deterministic.
             top = top[np.lexsort((top, -acc[top]))]
             return top.astype(np.int32), acc[top].astype(np.float64)
+
+        if method == "window_scan":
+            docs, scores, self.last_postings_scored = window_topk(
+                self._offsets, self._postings, self._impacts,
+                self._block_offsets, self._block_last, self._block_max,
+                terms, k, mask, len(self.doc_ids), self.WINDOW,
+            )
+            return docs, scores
 
         docs, scores, self.last_postings_scored = daat_topk(
             self._offsets, self._postings, self._impacts, self._max_impact,
