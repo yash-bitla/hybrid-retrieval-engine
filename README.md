@@ -7,7 +7,7 @@ The common advice is "add hybrid search and a reranker". This project tests each
 - **Dense retrieval is better than BM25** on both datasets, by 0.05 and 0.17 nDCG@10.
 - **Rank fusion (RRF) is not better than dense alone.** It is equal on one dataset and significantly worse on the other.
 - **Weighted fusion with a tuned weight is better than dense**, on both datasets, by a small margin (0.02 and 0.01).
-- **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: 28 to 240 times the latency for no significant gain.
+- **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: the small one takes 6 to 40 times the latency and the large one 28 to 237 times, for no significant gain.
 - **The BM25 search is 2.1 to 3.0 times faster than bm25s** (P50, 522,931 documents, top 10), with the same top 10 scores, with and without a random filter. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
 - **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but its slow queries (P95) are slower than those of bm25s.
 - **Approximate search (HNSW) is not worth it at 57,000 documents.** It makes the vector search 4.5 times faster and the whole query 13% faster, because the query encoder dominates.
@@ -18,7 +18,7 @@ The common advice is "add hybrid search and a reranker". This project tests each
 
 Every number below comes from a script in [`benchmarks/`](benchmarks), and the raw output is in [`benchmarks/results/`](benchmarks/results).
 
-The story behind these results is in the blog post [Your RAG search may not need a reranker. Here is how I checked mine.](https://yashbitla.com/blog/testing-hybrid-search-advice/)
+The story behind these results is in the blog post [I tested the standard RAG recipe. About half held up.](https://yashbitla.com/blog/testing-hybrid-search-advice/)
 
 ## Quick start
 
