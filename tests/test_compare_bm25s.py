@@ -1,6 +1,9 @@
 import numpy as np
 import pytest
-from benchmarks.compare_bm25s import correct, make_filters, verdict
+from benchmarks.compare_bm25s import correct, make_filters, pick, share_index, verdict
+
+from corpora import random_corpus, random_queries
+from hybrid_retrieval import BM25Index, tokenize
 
 
 def test_filters() -> None:
@@ -34,3 +37,35 @@ def test_correct_rejects_wrong_results() -> None:
     assert not correct(np.array([1, 0]), np.array([3.0, 2.0]), truth, k=2)  # blocked document
     assert not correct(np.array([1]), np.array([3.0]), truth, k=2)  # too short
     assert not correct(np.array([1, 1]), np.array([3.0, 2.0]), truth, k=2)  # repeated
+
+
+def test_correct_with_more_documents_than_k() -> None:
+    truth = np.random.default_rng(0).random(5000)
+    best = np.argsort(-truth)[:10]
+    assert correct(best, truth[best], truth, k=10)
+    second = np.argsort(-truth)[1:11]
+    assert not correct(second, truth[second], truth, k=10)
+
+
+def test_pick_queries() -> None:
+    queries = [f"q{i}" for i in range(50)]
+    assert pick(queries, 5, seed=None) == queries[:5]
+    sample = pick(queries, 5, seed=0)
+    assert sample == pick(queries, 5, seed=0) != queries[:5]
+    assert len(set(sample)) == 5 and set(sample) <= set(queries)
+
+
+def test_bm25s_finds_the_same_on_a_shared_index() -> None:
+    bm25s = pytest.importorskip("bm25s")
+    corpus = random_corpus(3, 500)
+    index = BM25Index(list(corpus), corpus.values())
+    own = bm25s.BM25(k1=1.2, b=0.75, method="lucene", backend="numba")
+    own.index([tokenize(t) for t in corpus.values()], show_progress=False)
+    shared = share_index(index)
+    for query in random_queries(4, 30):
+        words = sorted(set(tokenize(query)) & set(own.vocab_dict))
+        found = [
+            r.retrieve([[r.vocab_dict[w] for w in words]], k=10, show_progress=False).scores
+            for r in (own, shared)
+        ]
+        np.testing.assert_allclose(found[0], found[1], rtol=1e-5)
