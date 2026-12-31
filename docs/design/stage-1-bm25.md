@@ -133,6 +133,13 @@ index.search_terms(term_ids, k=10, method="window", allowed=mask)    # document 
 5. **MS MARCO**, only after a pass and an approved download. The current index builder keeps Python lists for every term. I expect that to exceed 18 GB of memory at this size, so this step first needs a compact builder with the same output. bm25s has the same problem with token lists, so it receives prepared integer lists, and each engine runs in its own process. If either engine still does not fit, both use the same smaller part of the collection, and the report states its size.
 6. **README.** This step runs after a pass or a failure. Put the bm25s comparison above the "9.6 times" result, including the losses.
 
+**Changed before the MS MARCO run (2026-12-31).** These rules were fixed before the first search on MS MARCO:
+
+- Both engines search one shared index, in one process. The builder of bm25s needed 116 bytes for each posting on Quora, which does not fit in 18 GB at this size. On Quora, bm25s has the same speed on the shared index (P50 0.579 ms) as on its own (0.578 to 0.579 ms), and its scores agree to a relative 3e-7. The build time of bm25s is therefore not compared.
+- The queries are 1,000 random ones of the `dev` split, with seed 0.
+- The verdict is for `window`, with the `WINDOW` and `PATH_RATIO` that were tuned on Quora. The pass rule does not change. The other methods are reported, but they do not count.
+- If the result is a failure, it is reported as a failure. A result after new tuning gets its own label, and uses other queries for the tuning.
+
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
 
 ## Tests
