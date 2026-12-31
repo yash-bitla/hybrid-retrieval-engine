@@ -12,6 +12,7 @@ def daat_topk(
     terms: npt.NDArray[np.int64],
     k: int,
     prune: bool,
+    allowed: npt.NDArray[np.bool_],
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64], int]:
     """Document-at-a-time top-k over the posting lists of `terms`, with optional MaxScore.
 
@@ -28,6 +29,9 @@ def daat_topk(
     The result is the same top k as an exhaustive search. A skipped document scores at
     most theta, and every document already in the top k has a smaller index, so the
     skipped one also loses a tie.
+
+    `allowed` holds one flag per document. An empty array means no filter. A blocked
+    document is passed over before any of its postings is scored.
     """
     order = np.argsort(max_impact[terms])
     terms = terms[order]
@@ -52,6 +56,12 @@ def daat_topk(
                 doc = postings[cur[i]]
         if doc == no_doc:
             break
+
+        if len(allowed) > 0 and not allowed[doc]:
+            for i in range(first, m):
+                if cur[i] < end[i] and postings[cur[i]] == doc:
+                    cur[i] += 1
+            continue
 
         score = 0.0
         for i in range(first, m):

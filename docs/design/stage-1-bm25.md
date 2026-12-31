@@ -1,0 +1,160 @@
+# Stage 1 design: BM25 search that is faster than bm25s, with filters
+
+Date: 2026-12-31. Status: approved 2026-12-31, built, passed on Quora.
+
+## Intent
+
+This repo measures which retrieval methods work. It does not yet show that its own engine is faster than a tool that people use. Its best speed result (9.6 times at P50, on Quora) is against its own NumPy code, and no search method accepts a filter.
+
+Stage 1 fixes both points for keyword search. The result must be a claim that a reader can reproduce with one command.
+
+Later stages add a filtered vector scan, a method chooser and a full hybrid comparison. They each get their own design.
+
+## Goals
+
+1. Exact top-k BM25 search, with an optional filter, on one thread.
+2. A fair benchmark against bm25s.
+3. A report that shows where the engine loses, not only where it wins.
+
+## Non-goals
+
+- Vector search, fusion, reranking, a server, saved indexes, updates, deletes.
+- More than one query thread.
+- Better ranking quality. The formula and the tokenizer stay the same, so the quality stays the same.
+- A comparison with Tantivy, Lucene or PISA. The README must not claim a win over them.
+
+A fast result that returns a different top k is a failure, not a trade-off.
+
+## The opponent
+
+[bm25s](https://github.com/xhluca/bm25s) 0.3.18, released 2026-12-28, with `backend="numba"`. These facts come from its source at that tag:
+
+- It adds the stored score of every posting of every query term into one array with a slot for each document. It then selects the top k from the full array. (`scoring.py`, `numba/retrieve_utils.py`, `numba/selection.py`)
+- Its filter is `weight_mask`. It multiplies the finished scores by the mask, so a filter removes no scoring work.
+- A word that occurs twice in a query counts twice. This repo counts it once.
+- Its Lucene formula leaves out the constant factor `k1 + 1`. This repo includes it. The order of results is the same.
+- It fills the result with documents of score 0 when fewer than k documents match.
+
+## Benchmark
+
+### Equal conditions
+
+- Same machine, one thread, `k = 10`, `k1 = 1.2`, `b = 0.75`, `method="lucene"`, float32 scores.
+- Both engines index the token lists from this repo's `tokenize`.
+- Both engines receive integer term numbers from their own vocabulary, for the same distinct terms. Tokenizing and the vocabulary lookup are outside the timer for both.
+- Both engines return document numbers and scores. Neither builds a list of string IDs inside the timer.
+- Queries with no known term are left out for both engines, and their count is reported. A single bm25s call with such a query raises an error.
+- `weight_mask` is a float32 array of 0 and 1. Our filter is a boolean array. Both are made before the timer starts. All other filter work is inside the timer, for example finding which windows contain an allowed document.
+- The bm25s index is built with its Numba sorter activated by hand. At this version, the automatic activation does not run by default, and the build would use the slower NumPy sort.
+- Each engine runs all queries once before timing, so compilation is not measured.
+- Five repetitions. The engine that runs first alternates. The reported P50 and P95 are the medians over the five repetitions, and the range is reported too.
+
+bm25s has some Python cost for each `retrieve` call, and a smaller one for each term. To show that a win does not come from that cost, the benchmark also sends all queries to bm25s in one call and reports its mean time for each query. This removes the cost of each call, but not the cost of each term. If our mean is not at least 2 times faster than that number, the README must say so beside the claim.
+
+### Data
+
+| Data | Documents | Queries | When |
+|---|---:|---|---|
+| Quora (BEIR) | 522,931 | the 1,000 that `benchmarks/pruning.py` uses | first |
+| MS MARCO passages (BEIR) | about 8.8 million | 1,000 from the `dev` split, fixed seed | only after a pass on Quora |
+
+Downloads: `quora.zip` is 15.9 MB, `msmarco.zip` is 1.08 GB (server headers, 2026-12-31). The bm25s wheel is 78 kB. Each download needs approval first.
+
+### Filters
+
+| Filter | Allowed documents | Used for the verdict |
+|---|---|---|
+| none | 100% | yes |
+| random 10% | each document allowed with p = 0.1, fixed seed | yes |
+| random 1% | each document allowed with p = 0.01, fixed seed | yes |
+| one block, 1% | a continuous range of documents, like one customer's files | no, reported only |
+
+### Correctness
+
+For every query and every filter, the ten scores must equal those of an exhaustive search over the allowed documents, with relative tolerance 1e-5. The scores of bm25s, multiplied by `k1 + 1`, must match too, after its zero scores are removed. Document lists may differ only where scores are equal within the tolerance.
+
+### Pass rule (written before any run)
+
+Stage 1 passes on Quora if all of these are true for **each** of the three verdict filters:
+
+- bm25s P50 / our P50 is at least 2.0.
+- Our P95 is not higher than the P95 of bm25s.
+- Every query passes the correctness check.
+
+If one filter fails, the stage does not pass. The README then shows the full table and claims only the filters that passed. If no filter passes, the README reports the comparison as a loss. MS MARCO uses the same rule and gets its own verdict.
+
+## Approaches
+
+| Approach | For | Against |
+|---|---|---|
+| A. Keep the current document-at-a-time MaxScore and add a filter check | Smallest change | Its loop is slow: with pruning off, it takes 6.61 ms at P50 on Quora against 4.30 ms for NumPy |
+| **B. MaxScore over windows of documents (chosen)** | Simple inner loops like bm25s, and it can skip full windows | More code, and a window size to tune |
+| C. Copy bm25s and optimize its loops | Simple | Still reads every posting, so a filter still saves little |
+
+B is my recommendation. It joins the two ideas already discussed: skip blocks, and filter first. Lucene is known to use a similar method, but I did not check its source for this document.
+
+## How approach B works
+
+**Index.** The three flat arrays stay. Each posting list is also divided into blocks of 128 postings. Each block stores its last document number and its largest score. A full block uses 128 x 8 = 1,024 bytes, and the extra data is 8 bytes, or about 0.8%. Rare terms cost more in proportion, because each term needs at least one block. The report gives the measured total.
+
+**Search.** Documents are processed in ascending windows, for example 4,096 documents each.
+
+1. If the filter allows no document in the window, skip the window. This helps the block filter. It almost never happens with the random filters: at 1%, a window of 4,096 documents has about 41 allowed documents.
+2. For each term, find the largest score of its blocks that overlap the window. If the sum over all terms cannot beat the current k-th best score, skip the window.
+3. Divide the terms into essential and non-essential for this window, with the MaxScore rule.
+4. Add the scores of the essential terms into a small array, one term at a time.
+5. For each allowed document in that array, in ascending order, add the non-essential terms by lookup. Stop early if the document cannot win.
+6. Update the top k.
+
+**Changed during the build (2026-12-31).** Ascending windows gave 1.6 times at P50 on the tuning queries, and P95 was slower than bm25s. The built version visits windows from the highest sum of limits to the lowest, and it reads short lists directly to get exact limits. Ties are decided by the document number, and a document is dropped only when it is strictly below the k-th best score. The two paragraphs around this note describe the first version.
+
+**Exactness.** Sums and limits use float64, as today. A document that ties with the current worst result loses, because its number is higher. This is the existing tie rule, and windows in ascending order keep it.
+
+**Small filters.** With 1% allowed, step 4 still adds scores for many blocked documents. A second path goes through the allowed document numbers in ascending order and looks up each term. On Quora, 1% is about 5,229 documents. Its results must be the same as those of the window path. The engine selects a path from the number of allowed documents and the lengths of the posting lists. The limit is tuned on queries outside the benchmark.
+
+## Interface
+
+```python
+index.search("refund policy", k=10, method="window", allowed=mask)   # (doc_id, score) pairs
+index.search_terms(term_ids, k=10, method="window", allowed=mask)    # document numbers and scores, as arrays
+```
+
+- `search` finds the term numbers, calls `search_terms` and converts the result. The benchmark times `search_terms`.
+- `allowed` is a boolean array with one value for each document, in index order. `None` means no filter. A wrong length or type raises `ValueError`.
+- `allowed` works with every method. `"exhaustive"` with a filter is the reference for the tests.
+- The existing methods and the default stay, so the published tables can still be reproduced.
+
+## Order of work
+
+1. **Harness and baseline.** Add `allowed` to the existing methods, add the bm25s benchmark, and run it with the current MaxScore. This shows the real gap.
+2. **Window search without a filter**, with tests against the exhaustive search.
+3. **Window search with a filter, and the small-filter path.** Measure each alone, so the report shows what each one adds.
+4. **Verdict on Quora.** If it fails after step 3, stop and report. Do not change the rule.
+5. **MS MARCO**, only after a pass and an approved download. The current index builder keeps Python lists for every term. I expect that to exceed 18 GB of memory at this size, so this step first needs a compact builder with the same output. bm25s has the same problem with token lists, so it receives prepared integer lists, and each engine runs in its own process. If either engine still does not fit, both use the same smaller part of the collection, and the report states its size.
+6. **README.** This step runs after a pass or a failure. Put the bm25s comparison above the "9.6 times" result, including the losses.
+
+If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
+
+## Tests
+
+- Random collections, with and without filters: every method equals the exhaustive search, for k = 1, 10 and 100.
+- Filters that allow no document, one document, all documents, and fewer than k matches.
+- Documents on both sides of a window edge and a block edge.
+- The window path and the small-filter path return the same result for the same filter.
+- Ties inside one window and across two windows.
+- CI runs the tests only, not the benchmark. bm25s is an optional benchmark dependency, pinned to 0.3.18.
+
+## Report
+
+`benchmarks/results/<dataset>-bm25s.json` and `.md` hold, for each data set, filter and engine: P50, P95 and mean with ranges, the correctness result, the build time, the index size, the share of postings read, the versions and the machine.
+
+## Risks
+
+- **The gain may be under 2 times.** bm25s in Numba mode is compiled, so it may be faster than the NumPy code behind the 9.6 times result.
+- **P95 is the hard part.** The current MaxScore gains only 2.4 times there against NumPy. Queries with only common words prune badly.
+- **Random filters are easy to make but not realistic.** The block filter is a first check. The README must state this limit.
+- **One laptop.** Only the ratios are claims, not the absolute times.
+
+## Left to the builder
+
+The window size, the block search method, the top-k structure, file names inside `src/`, and the filter seed. Tune the window size on Quora queries that are not among the 1,000 benchmark queries.

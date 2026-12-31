@@ -3,6 +3,7 @@ import random
 
 import pytest
 
+from corpora import random_corpus
 from hybrid_retrieval import BM25Index, tokenize
 from hybrid_retrieval.bm25 import Method
 
@@ -82,16 +83,6 @@ def test_mismatched_lengths_raise() -> None:
         BM25Index(["d1"], [])
 
 
-def random_corpus(seed: int, num_docs: int) -> dict[str, str]:
-    rng = random.Random(seed)
-    # "the" is in almost every document, like a stopword. The other words are rare.
-    vocab = [f"w{i}" for i in range(300)]
-    return {
-        f"d{i}": " ".join(["the"] * rng.randint(0, 3) + rng.choices(vocab, k=rng.randint(1, 30)))
-        for i in range(num_docs)
-    }
-
-
 @pytest.mark.parametrize("method", ["daat", "maxscore"])
 @pytest.mark.parametrize("k", [1, 10, 100])
 def test_compiled_search_returns_the_exhaustive_top_k(method: Method, k: int) -> None:
@@ -141,3 +132,9 @@ def test_ties_break_by_document_order_in_every_method() -> None:
     index = BM25Index(["a", "b", "c"], ["cat dog", "cat dog", "cat dog"])
     for method in ("exhaustive", "daat", "maxscore"):
         assert [d for d, _ in index.search("cat dog", k=2, method=method)] == ["a", "b"]
+
+
+def test_unknown_method_raises() -> None:
+    index = BM25Index(list(DOCS), list(DOCS.values()))
+    with pytest.raises(ValueError, match="method"):
+        index.search("cat", method="maxscroe")  # type: ignore[arg-type]
