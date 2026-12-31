@@ -132,3 +132,9 @@ def test_ties_break_by_document_order_in_every_method() -> None:
     index = BM25Index(["a", "b", "c"], ["cat dog", "cat dog", "cat dog"])
     for method in ("exhaustive", "daat", "maxscore"):
         assert [d for d, _ in index.search("cat dog", k=2, method=method)] == ["a", "b"]
+
+
+def test_unknown_method_raises() -> None:
+    index = BM25Index(list(DOCS), list(DOCS.values()))
+    with pytest.raises(ValueError, match="method"):
+        index.search("cat", method="maxscroe")  # type: ignore[arg-type]

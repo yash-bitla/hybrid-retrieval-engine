@@ -207,3 +207,58 @@ def window_topk(
 
     docs, scores = _best_first(top_docs[:size], top_scores[:size])
     return docs, scores, scored
+
+
+@njit(cache=True)  # type: ignore[untyped-decorator]
+def allowed_topk(
+    offsets: npt.NDArray[np.int64],
+    postings: npt.NDArray[np.int32],
+    impacts: npt.NDArray[np.float32],
+    max_impact: npt.NDArray[np.float32],
+    terms: npt.NDArray[np.int64],
+    k: int,
+    allowed_docs: npt.NDArray[np.int64],
+) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64], int]:
+    """Exact top-k by looking up each allowed document. Good when few documents are allowed.
+
+    `allowed_docs` holds the allowed document indexes, ascending. Terms are looked up from
+    the largest possible impact to the smallest. A document is dropped as soon as the
+    terms that are left cannot lift it above the k-th best score.
+    """
+    terms = terms[np.argsort(max_impact[terms])]
+    m = len(terms)
+    prefix = np.cumsum(max_impact[terms].astype(np.float64))
+    cur = offsets[terms].copy()
+    end = offsets[terms + 1]
+
+    top_scores = np.full(k, -np.inf)
+    top_docs = np.full(k, -1, dtype=np.int32)
+    size = 0
+    worst = 0
+    theta = 0.0  # a document that matches no term is not a result
+    scored = 0
+
+    for doc in allowed_docs:
+        score = 0.0
+        alive = True
+        for i in range(m - 1, -1, -1):
+            if score + prefix[i] <= theta:
+                alive = False
+                break
+            cur[i] = _seek(postings, cur[i], end[i], doc)
+            if cur[i] < end[i] and postings[cur[i]] == doc:
+                score += impacts[cur[i]]
+                scored += 1
+        if not alive or score <= theta:
+            continue
+        if size < k:
+            top_scores[size], top_docs[size] = score, doc
+            size += 1
+        else:
+            top_scores[worst], top_docs[worst] = score, doc
+        if size == k:
+            worst = _worst(top_scores, top_docs)
+            theta = top_scores[worst]
+
+    docs, scores = _best_first(top_docs[:size], top_scores[:size])
+    return docs, scores, scored

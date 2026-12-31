@@ -3,6 +3,7 @@ import pytest
 
 from corpora import assert_same_top_k, random_corpus, random_queries
 from hybrid_retrieval import BM25Index
+from hybrid_retrieval.bm25 import Method
 from hybrid_retrieval.window import build_blocks
 
 
@@ -68,3 +69,46 @@ def test_window_skips_work(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(index, "WINDOW", 64)
     index.search("the w1 w2 w3", method="window_scan")
     assert 0 < index.last_postings_scored < index.num_postings("the w1 w2 w3") / 2
+
+
+@pytest.mark.parametrize("k", [1, 10, 100])
+@pytest.mark.parametrize("share", [1.0, 0.5, 0.1, 0.01, 0.0])
+def test_allowed_scan_matches_truth(corpus_index: BM25Index, k: int, share: float) -> None:
+    allowed = np.random.default_rng(0).random(len(corpus_index)) < share
+    for query in random_queries(seed=2, n=50):
+        assert_same_top_k(corpus_index, query, k, "allowed_scan", allowed)
+
+
+def test_allowed_scan_needs_a_filter(corpus_index: BM25Index) -> None:
+    with pytest.raises(ValueError, match="allowed_scan"):
+        corpus_index.search("the w1", method="allowed_scan")
+
+
+def test_paths_agree(corpus_index: BM25Index) -> None:
+    allowed = np.random.default_rng(3).random(len(corpus_index)) < 0.05
+    for query in random_queries(seed=6, n=50):
+        terms = corpus_index.term_ids(query)
+        a, b, c = (
+            corpus_index.search_terms(terms, 10, m, allowed)[1].tolist()
+            for m in ("window", "window_scan", "allowed_scan")
+        )
+        assert a == pytest.approx(b, rel=1e-9)
+        assert a == pytest.approx(c, rel=1e-9)
+
+
+def test_path_choice(corpus_index: BM25Index, monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = np.random.default_rng(3).random(len(corpus_index)) < 0.05
+    query = "the w1 w2 w3"
+
+    def work(method: Method) -> int:
+        corpus_index.search(query, method=method, allowed=allowed)
+        return corpus_index.last_postings_scored
+
+    # The two paths score a different number of postings, which shows the one that ran.
+    assert work("window_scan") != work("allowed_scan")
+    monkeypatch.setattr(corpus_index, "PATH_RATIO", 0.0)
+    assert work("window") == work("window_scan")
+    monkeypatch.setattr(corpus_index, "PATH_RATIO", float("inf"))
+    assert work("window") == work("allowed_scan")
+    # Without a filter there is only one path.
+    assert_same_top_k(corpus_index, query, 10, "window")
