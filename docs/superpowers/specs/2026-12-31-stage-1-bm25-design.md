@@ -106,6 +106,8 @@ B is my recommendation. It joins the two ideas already discussed: skip blocks, a
 5. For each allowed document in that array, in ascending order, add the non-essential terms by lookup. Stop early if the document cannot win.
 6. Update the top k.
 
+**Changed during the build (2026-12-31).** Ascending windows gave 1.6 times at P50 on the tuning queries, and P95 was slower than bm25s. The built version visits windows from the highest sum of limits to the lowest, and it reads short lists directly to get exact limits. Ties are decided by the document number, and a document is dropped only when it is strictly below the k-th best score. The two paragraphs around this note describe the first version.
+
 **Exactness.** Sums and limits use float64, as today. A document that ties with the current worst result loses, because its number is higher. This is the existing tie rule, and windows in ascending order keep it.
 
 **Small filters.** With 1% allowed, step 4 still adds scores for many blocked documents. A second path goes through the allowed document numbers in ascending order and looks up each term. On Quora, 1% is about 5,229 documents. Its results must be the same as those of the window path. The engine selects a path from the number of allowed documents and the lengths of the posting lists. The limit is tuned on queries outside the benchmark.

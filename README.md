@@ -9,7 +9,7 @@ The common advice is "add hybrid search and a reranker". This project tests each
 - **Weighted fusion with a tuned weight is better than dense**, on both datasets, by a small margin (0.02 and 0.01).
 - **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: 28 to 240 times the latency for no significant gain.
 - **The BM25 search is 2.1 to 3.0 times faster than bm25s** (P50, 522,931 documents, top 10), with the same results, with and without a random filter. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
-- **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but it loses to bm25s.
+- **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but its slow queries (P95) are slower than those of bm25s.
 - **Approximate search (HNSW) is not worth it at 57,000 documents.** It makes the vector search 4.5 times faster and the whole query 13% faster, because the query encoder dominates.
 
 ![nDCG@10 against P95 latency for two rerankers at four depths. Both lines fall as depth grows, and only one point is above the first-stage line.](benchmarks/results/scifact-rerank.png)
@@ -144,7 +144,7 @@ The rule was fixed [before the first run](docs/superpowers/specs/2026-12-31-stag
 - **The window search passes for all three filters.** P50 is 3.03, 2.57 and 2.08 times faster than bm25s. Every result of both engines was correct.
 - **The 1% result is close to the limit.** The batch column compares means and sends all queries to bm25s in one call, which removes its cost for each call. At 1% the window search is then 1.94 times faster, which is less than 2.
 - **The gain is smaller for slow queries.** P95 is 1.52 to 1.72 times faster. Those queries have many common words, so less work can be skipped.
-- **Plain MaxScore loses to bm25s.** Its P95 is 2.9 to 4.4 times slower in the three cases above. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
+- **Plain MaxScore fails the rule.** With no filter its P50 is 1.35 times faster than bm25s, but its P95 is 2.8 to 4.4 times slower across the three filters. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
 - **bm25s applies a filter after it has scored every document.** The window search skips windows with no allowed document, so a filter on one continuous block of documents gives the largest gain, 5.02 times. That case was not part of the rule.
 
 The search divides the documents into windows of 8,192. Each term has a limit in each window: the most that it can add to a score there. Windows are visited from the highest sum of limits to the lowest, and the search stops when no window that is left can change the top 10. For a small filter, it looks up only the allowed documents. The window size and the switch between the two paths were tuned on 500 other queries.
