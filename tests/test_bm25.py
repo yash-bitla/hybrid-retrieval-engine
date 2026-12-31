@@ -3,6 +3,7 @@ import random
 
 import pytest
 
+from corpora import random_corpus
 from hybrid_retrieval import BM25Index, tokenize
 from hybrid_retrieval.bm25 import Method
 
@@ -80,16 +81,6 @@ def test_unknown_term_and_empty_index() -> None:
 def test_mismatched_lengths_raise() -> None:
     with pytest.raises(ValueError):
         BM25Index(["d1"], [])
-
-
-def random_corpus(seed: int, num_docs: int) -> dict[str, str]:
-    rng = random.Random(seed)
-    # "the" is in almost every document, like a stopword. The other words are rare.
-    vocab = [f"w{i}" for i in range(300)]
-    return {
-        f"d{i}": " ".join(["the"] * rng.randint(0, 3) + rng.choices(vocab, k=rng.randint(1, 30)))
-        for i in range(num_docs)
-    }
 
 
 @pytest.mark.parametrize("method", ["daat", "maxscore"])
