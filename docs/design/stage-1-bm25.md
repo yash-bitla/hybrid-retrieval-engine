@@ -1,6 +1,6 @@
 # Stage 1 design: BM25 search that is faster than bm25s, with filters
 
-Date: 2026-12-31. Status: approved 2026-12-31, built, passed on Quora.
+Date: 2026-12-31. Status: approved 2026-12-31, built. Passed on MS MARCO. On Quora, the random 1% filter failed after a correction on 2027-01-01.
 
 ## Intent
 
@@ -133,6 +133,25 @@ index.search_terms(term_ids, k=10, method="window", allowed=mask)    # document 
 5. **MS MARCO**, only after a pass and an approved download. The current index builder keeps Python lists for every term. I expect that to exceed 18 GB of memory at this size, so this step first needs a compact builder with the same output. bm25s has the same problem with token lists, so it receives prepared integer lists, and each engine runs in its own process. If either engine still does not fit, both use the same smaller part of the collection, and the report states its size.
 6. **README.** This step runs after a pass or a failure. Put the bm25s comparison above the "9.6 times" result, including the losses.
 
+**Changed before the MS MARCO run (2026-12-31).** These rules were fixed before the first search on MS MARCO:
+
+- Both engines search one shared index, in one process. The builder of bm25s needed about 116 bytes for each posting on Quora (one measurement, not in a result file), which does not fit in 18 GB at this size. On Quora, bm25s has the same speed on the shared index (P50 0.579 ms) as on its own (0.578 to 0.579 ms), and its scores agree to a relative 3e-7. The build time of bm25s is therefore not compared.
+- The queries are 1,000 random ones of the `dev` split, with seed 0.
+- The verdict is for `window`, with the `WINDOW` and `PATH_RATIO` that were tuned on Quora. The pass rule does not change. The other methods are reported, but they do not count.
+- If the result is a failure, it is reported as a failure. A result after new tuning gets its own label, and uses other queries for the tuning.
+
+**The first MS MARCO run was interrupted (2027-01-01).** It passed for all three filters (P50 10.69, 5.20 and 3.13 times faster, no wrong result), but the laptop entered sleep 136 times while it ran. The timer does not count sleep, but the speed of the processor just after each wake is not known. The run is therefore repeated once, with the same code, queries and settings, on a laptop that stays awake. The repeat is the published result, also if it is worse, and the numbers of the first run stay here.
+
+**The comparison was not fair to bm25s with a filter (found in review, 2027-01-01).** All runs up to this date used `backend="numba"`. That setting puts the filtered scores in a new array. bm25s has a second compiled setting that filters in place: the default backend with `activate_numba_scorer()` and `backend_selection="numba"`. The reviewer measured it on Quora: with the random 1% filter, the window search was then 1.83 times faster at P50, which is less than 2. So the rule changes, before any new official run:
+
+- Each run measures both settings of bm25s. For each filter and each statistic, the faster setting counts.
+- The limits stay the same: 2 times at P50, a P95 that is not worse, and no wrong result. The search code and its settings stay the same too.
+- Quora and MS MARCO both run again under this rule. The results replace the old ones, also where a pass becomes a failure. The speedups of the first MS MARCO run are against the slower setting.
+
+With a shared index, the check for wrong results compares all engines with the same postings. It cannot find an error in the index builder. The evidence for the builder is that its index is bit-identical to that of the old builder on Quora and on random collections. It was not compared at the size of MS MARCO.
+
+**Final result (2027-01-01).** P50 speedups for no filter, random 10% and random 1%: MS MARCO 10.43, 4.39, 2.62 (pass, pass, pass), Quora 3.17, 2.45, 1.94 (pass, pass, **fail**). No wrong result, and the laptop did not sleep.
+
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
 
 ## Tests
@@ -146,7 +165,7 @@ If the baseline in step 1 already passes, do not build the window search for Quo
 
 ## Report
 
-`benchmarks/results/<dataset>-bm25s.json` and `.md` hold, for each data set, filter and engine: P50, P95 and mean with ranges, the correctness result, the build time, the index size, the share of postings read, the versions and the machine.
+`benchmarks/results/<dataset>-bm25s.json` and `.md` (`<dataset>-shared-bm25s` for a shared index) hold, for each data set, filter and engine: P50, P95 and mean with ranges, the correctness result, the build time, the index size, the share of postings read, the versions and the machine.
 
 ## Risks
 

@@ -5,8 +5,16 @@
 `--tune` prints the times that WINDOW and PATH_RATIO in BM25Index are chosen from. It
 uses queries that the comparison does not use, and it does not run bm25s.
 
+`--shared-index` is for a collection that is too large to index twice. It reads the texts
+as a stream, and bm25s searches the postings and scores that this repo's index holds:
+
+    python -m benchmarks.compare_bm25s --dataset msmarco --split dev --query-seed 0 \\
+        --shared-index --methods window_scan allowed_scan window
+
+bm25s runs in two settings, and the speedups are against the faster one for each filter.
+
 The conditions and the pass rule were fixed before the first run, in
-docs/design/stage-1-bm25.md.
+docs/design/stage-1-bm25.md. That file also lists each later change, with its reason.
 """
 
 import os
@@ -16,10 +24,11 @@ os.environ["NUMBA_NUM_THREADS"] = "1"
 import argparse
 import json
 import platform
+import random
+import resource
 import time
 from collections.abc import Callable
 from importlib.metadata import version
-from itertools import islice
 from pathlib import Path
 from typing import Any, get_args
 
@@ -28,7 +37,7 @@ import numpy.typing as npt
 
 from benchmarks.run import ROOT
 from hybrid_retrieval import BM25Index, tokenize
-from hybrid_retrieval.beir import download, load
+from hybrid_retrieval.beir import download, load_queries, stream_corpus
 from hybrid_retrieval.bm25 import Mask, Method
 
 K = 10
@@ -41,6 +50,8 @@ MIN_SPEEDUP = 2.0
 
 Result = tuple[npt.NDArray[Any], npt.NDArray[Any]]  # document indexes, scores
 Search = Callable[[int, str], Result]  # (query number, filter name)
+Weights = npt.NDArray[np.float32]
+Retrieve = Callable[[list[list[int]], Weights | None], Result]  # one row per query
 
 
 def make_filters(n: int, seed: int = 0) -> dict[str, Mask | None]:
@@ -56,6 +67,71 @@ def make_filters(n: int, seed: int = 0) -> dict[str, Mask | None]:
     }
 
 
+def pick(queries: list[str], n: int, seed: int | None) -> list[str]:
+    """The first n queries, or a random sample of n if there is a seed."""
+    return (
+        queries[:n] if seed is None else random.Random(seed).sample(queries, min(n, len(queries)))
+    )
+
+
+def tuning_queries(queries: list[str], n: int, seed: int | None, size: int = 500) -> list[str]:
+    """The first `size` queries whose text is not in `pick(queries, n, seed)`."""
+    used = set(pick(queries, n, seed))
+    return [q for q in queries if q not in used][:size]
+
+
+def rival_settings(rival: Any) -> dict[str, Retrieve]:
+    """Two ways to search the same bm25s index with compiled code.
+
+    "bm25s" is `backend="numba"`, which puts the filtered scores in a new array. The other
+    one is the default backend with `activate_numba_scorer()` and the compiled top-k. It
+    filters in place, which is faster on a large collection.
+    """
+    import bm25s
+
+    in_place = bm25s.BM25(k1=rival.k1, b=rival.b, method=rival.method, backend="numpy")
+    in_place.activate_numba_scorer()
+    for name in ["scores", "nonoccurrence_array", "vocab_dict", "unique_token_ids_set"]:
+        setattr(in_place, name, getattr(rival, name))
+
+    def setting(searcher: Any) -> Retrieve:
+        def retrieve(terms: list[list[int]], weights: Weights | None) -> Result:
+            docs, scores = searcher.retrieve(
+                terms, k=K, show_progress=False, weight_mask=weights, backend_selection="numba"
+            )
+            return docs, scores
+
+        return retrieve
+
+    return {"bm25s": setting(rival), "bm25s, in-place filter": setting(in_place)}
+
+
+def fastest(times: list[dict[str, float]]) -> dict[str, float]:
+    """The lowest value of each statistic."""
+    return {name: min(t[name] for t in times) for name in times[0]}
+
+
+def share_index(index: BM25Index) -> Any:
+    """A bm25s searcher on the postings and scores of `index`, without its own build.
+
+    Both engines store the same data: for each term, the ascending document numbers and a
+    finished float32 score. Only the constant factor k1 + 1 differs, which bm25s leaves out.
+    """
+    import bm25s
+
+    rival = bm25s.BM25(k1=index.k1, b=index.b, method="lucene", backend="numba")
+    rival.scores = {
+        "data": index._impacts / np.float32(index.k1 + 1),
+        "indices": index._postings,
+        "indptr": index._offsets,
+        "num_docs": len(index),
+    }
+    rival.nonoccurrence_array = None
+    rival.vocab_dict = dict(index._term_ids)
+    rival.unique_token_ids_set = set(rival.vocab_dict.values())
+    return rival
+
+
 def verdict(ours: dict[str, float], theirs: dict[str, float], all_correct: bool) -> bool:
     return (
         all_correct
@@ -68,7 +144,10 @@ def correct(
     docs: npt.NDArray[Any], scores: npt.NDArray[Any], truth: npt.NDArray[Any], k: int
 ) -> bool:
     """Is this a correct top k? `truth` has every document's score, and 0 if it is blocked."""
-    expected = np.sort(truth[truth > 0])[::-1][:k]
+    expected = truth[truth > 0]
+    if len(expected) > k:
+        expected = np.partition(expected, len(expected) - k)[-k:]
+    expected = np.sort(expected)[::-1]
     return (
         len(docs) == len(expected)
         and len(np.unique(docs)) == len(docs)
@@ -144,31 +223,44 @@ def main() -> None:
     parser.add_argument("--dataset", default="quora")
     parser.add_argument("--methods", nargs="+", choices=get_args(Method), default=["maxscore"])
     parser.add_argument("--tune", action="store_true")
+    parser.add_argument("--split", default="test")
+    parser.add_argument("--query-seed", type=int, help="random queries, not the first ones")
+    parser.add_argument("--shared-index", action="store_true")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmarks" / "results")
     args = parser.parse_args()
 
-    dataset = load(download(args.dataset, args.data_dir))
-    texts = list(dataset.corpus.values())
-    n = len(texts)
+    path = download(args.dataset, args.data_dir)
+    all_queries = list(load_queries(path, args.split).values())
+    doc_ids = [doc_id for doc_id, _ in stream_corpus(path)]
+    n = len(doc_ids)
+    stream = (text for _, text in stream_corpus(path))
+    texts = stream if args.shared_index else list(stream)
 
     start = time.perf_counter()
-    index = BM25Index(list(dataset.corpus), texts, k1=K1, b=B)
+    index = BM25Index(doc_ids, texts, k1=K1, b=B)
     our_build_s = time.perf_counter() - start
+    print(f"built in {our_build_s:.1f} s, {len(index._postings):,} postings", flush=True)
     our_bytes = sum(v.nbytes for v in vars(index).values() if isinstance(v, np.ndarray))
 
     if args.tune:
-        tune(index, list(dataset.queries.values())[MAX_QUERIES : MAX_QUERIES + 500])
+        tune(index, tuning_queries(all_queries, MAX_QUERIES, args.query_seed))
         return
 
-    start = time.perf_counter()
-    rival = bm25s.BM25(k1=K1, b=B, method="lucene", backend="numba")
-    rival.activate_numba_csc()  # 0.3.18 does not do this by default, and builds slower without it
-    rival.index([tokenize(t) for t in texts], show_progress=False)
-    rival_build_s = time.perf_counter() - start
+    # With a shared index, our time includes reading the texts from disk.
+    build_s = {"ours_with_reading" if args.shared_index else "ours": our_build_s}
+    if args.shared_index:
+        rival = share_index(index)
+    else:
+        start = time.perf_counter()
+        rival = bm25s.BM25(k1=K1, b=B, method="lucene", backend="numba")
+        # 0.3.18 does not do this by default, and builds slower without it.
+        rival.activate_numba_csc()
+        rival.index([tokenize(t) for t in texts], show_progress=False)
+        build_s["bm25s"] = time.perf_counter() - start
     rival_bytes = sum(v.nbytes for v in rival.scores.values() if isinstance(v, np.ndarray))
 
-    asked = list(islice(dataset.queries.values(), MAX_QUERIES))
+    asked = pick(all_queries, MAX_QUERIES, args.query_seed)
     queries = [q for q in asked if len(index.term_ids(q))]
     our_terms = [index.term_ids(q) for q in queries]
     # The same distinct, known terms, as ids from the vocabulary of bm25s.
@@ -179,16 +271,19 @@ def main() -> None:
     filters = make_filters(n)
     weights = {f: None if m is None else m.astype(np.float32) for f, m in filters.items()}
 
-    def rival_search(i: int, name: str) -> Result:
-        docs, scores = rival.retrieve(
-            [rival_terms[i]], k=K, show_progress=False, weight_mask=weights[name]
-        )
-        return docs[0], scores[0]
+    rivals = rival_settings(rival)
+
+    def rival_search(retrieve: Retrieve) -> Search:
+        def search(i: int, name: str) -> Result:
+            docs, scores = retrieve([rival_terms[i]], weights[name])
+            return docs[0], scores[0]
+
+        return search
 
     def our_search(method: Method) -> Search:
         return lambda i, name: index.search_terms(our_terms[i], K, method, filters[name])
 
-    all_engines: dict[str, Search] = {"bm25s": rival_search}
+    all_engines = {name: rival_search(retrieve) for name, retrieve in rivals.items()}
     all_engines |= {m: our_search(m) for m in args.methods}
     print(f"{args.dataset}: {n:,} documents, {len(queries)} queries of {len(asked)}", flush=True)
 
@@ -208,7 +303,7 @@ def main() -> None:
             total += index.num_postings(query)
             for engine, search in engines.items():
                 docs, scores = search(i, name)
-                if engine == "bm25s":
+                if engine in rivals:
                     # bm25s leaves out the constant k1 + 1, and pads with documents of score 0.
                     docs, scores = docs[scores > 0], scores[scores > 0] * (K1 + 1)
                     scored[engine] += index.num_postings(query)
@@ -217,16 +312,19 @@ def main() -> None:
                 wrong[engine] += not correct(docs, scores, truth, K)
 
         passes: dict[str, list[npt.NDArray[np.float64]]] = {e: [] for e in engines}
-        batch = []
+        batch: dict[str, list[float]] = {name: [] for name in rivals}
         for r in range(REPETITIONS):
             order = list(engines) if r % 2 == 0 else list(engines)[::-1]
             for engine in order:
                 passes[engine].append(one_pass(engines[engine], len(queries), name))
-            start = time.perf_counter()
-            rival.retrieve(rival_terms, k=K, show_progress=False, weight_mask=weights[name])
-            batch.append((time.perf_counter() - start) * 1000.0 / len(queries))
+            for engine, retrieve in rivals.items():
+                start = time.perf_counter()
+                retrieve(rival_terms, weights[name])
+                batch[engine].append((time.perf_counter() - start) * 1000.0 / len(queries))
 
         times = {e: summarize(p) for e, p in passes.items()}
+        rival_times = fastest([times[name] for name in rivals])
+        rival_batch = min(float(np.median(b)) for b in batch.values())
         for engine in engines:
             row: dict[str, Any] = {
                 "filter": name,
@@ -236,13 +334,12 @@ def main() -> None:
                 "wrong_queries": wrong[engine],
                 "postings_scored": scored[engine] / total,
             }
-            if engine == "bm25s":
-                row["batch_mean_ms"] = float(np.median(batch))
+            if engine in rivals:
+                row["batch_mean_ms"] = float(np.median(batch[engine]))
             else:
-                rival_times = times["bm25s"]
                 row["speedup_p50"] = rival_times["p50_ms"] / row["p50_ms"]
                 row["speedup_p95"] = rival_times["p95_ms"] / row["p95_ms"]
-                row["speedup_mean_batch"] = float(np.median(batch)) / row["mean_ms"]
+                row["speedup_mean_batch"] = rival_batch / row["mean_ms"]
                 if name in VERDICT_FILTERS:
                     row["pass"] = verdict(times[engine], rival_times, wrong[engine] == 0)
             rows.append(row)
@@ -253,7 +350,7 @@ def main() -> None:
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for row in rows:
-        ours = row["engine"] != "bm25s"
+        ours = row["engine"] not in rivals
         gains = (
             f"{row['speedup_p50']:.2f} | {row['speedup_p95']:.2f} | {row['speedup_mean_batch']:.2f}"
             if ours
@@ -274,18 +371,26 @@ def main() -> None:
         "machine": f"{platform.system()} {platform.machine()}, Python {platform.python_version()}",
         "versions": {p: version(p) for p in ["bm25s", "numba", "numpy"]},
         "dataset": args.dataset,
+        "split": args.split,
+        "query_seed": args.query_seed,
+        "shared_index": args.shared_index,
         "documents": n,
+        "postings": len(index._postings),
+        "window": index.WINDOW,
+        "path_ratio": index.PATH_RATIO,
         "queries": len(queries),
         "queries_without_known_term": len(asked) - len(queries),
         "k": K,
         "repetitions": REPETITIONS,
-        "build_s": {"ours": our_build_s, "bm25s": rival_build_s},
+        "build_s": build_s,
+        "peak_memory_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "index_bytes": {"ours": our_bytes, "bm25s": rival_bytes},
         "rows": rows,
     }
     print(json.dumps({k: v for k, v in payload.items() if k != "rows"}))
-    (args.out_dir / f"{args.dataset}-bm25s.json").write_text(json.dumps(payload, indent=2) + "\n")
-    (args.out_dir / f"{args.dataset}-bm25s.md").write_text(table + "\n")
+    stem = f"{args.dataset}-shared-bm25s" if args.shared_index else f"{args.dataset}-bm25s"
+    (args.out_dir / f"{stem}.json").write_text(json.dumps(payload, indent=2) + "\n")
+    (args.out_dir / f"{stem}.md").write_text(table + "\n")
 
 
 if __name__ == "__main__":

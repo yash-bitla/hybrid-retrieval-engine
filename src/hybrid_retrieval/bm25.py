@@ -1,11 +1,11 @@
-from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Literal, get_args
 
 import numpy as np
 import numpy.typing as npt
 
 from hybrid_retrieval.maxscore import daat_topk
+from hybrid_retrieval.postings import build_postings, counts_to_impacts
 from hybrid_retrieval.tokenizer import tokenize
 from hybrid_retrieval.window_search import allowed_topk, build_blocks, window_topk
 
@@ -30,6 +30,8 @@ class BM25Index:
     offsets[t]:offsets[t + 1] of `doc_ids` (sorted ascending) and of `impacts`.
     `max_impact[t]` is the largest impact in that slice: the most that term t can add
     to any document's score. MaxScore pruning uses it to skip documents.
+
+    `texts` is read once, so it can be a generator that reads from disk.
     """
 
     # Documents per window in the "window_scan" search.
@@ -40,43 +42,28 @@ class BM25Index:
     def __init__(
         self,
         doc_ids: Sequence[str],
-        texts: Sequence[str],
+        texts: Iterable[str],
         k1: float = 1.2,
         b: float = 0.75,
     ) -> None:
-        if len(doc_ids) != len(texts):
-            raise ValueError("doc_ids and texts must have the same length")
         self.doc_ids = list(doc_ids)
         self.k1 = k1
         self.b = b
 
-        n = len(texts)
-        doc_lens = np.zeros(n, dtype=np.float32)
-        raw: dict[str, tuple[list[int], list[int]]] = {}
-        for i, text in enumerate(texts):
-            counts = Counter(tokenize(text))
-            doc_lens[i] = sum(counts.values())
-            for term, tf in counts.items():
-                docs, tfs = raw.setdefault(term, ([], []))
-                docs.append(i)
-                tfs.append(tf)
+        built = build_postings(texts)
+        n = len(built.doc_lens)
+        if len(self.doc_ids) != n:
+            raise ValueError("doc_ids and texts must have the same length")
+        self._term_ids = built.term_ids
+        self._offsets = built.offsets
+        self._postings = built.docs
 
-        self._term_ids = {term: t for t, term in enumerate(raw)}
-        dfs = np.asarray([len(docs) for docs, _ in raw.values()], dtype=np.int64)
-        self._offsets = np.concatenate(([0], np.cumsum(dfs))).astype(np.int64)
-        self._postings = np.fromiter(
-            (d for docs, _ in raw.values() for d in docs), dtype=np.int32, count=int(dfs.sum())
-        )
-        term_freqs = np.fromiter(
-            (f for _, freqs in raw.values() for f in freqs), dtype=np.float32, count=int(dfs.sum())
-        )
-
-        avg_len = float(doc_lens.mean()) if n else 0.0
-        norm = k1 * (1.0 - b + b * doc_lens / avg_len) if avg_len else doc_lens
+        dfs = np.diff(built.offsets)
+        avg_len = float(built.doc_lens.mean()) if n else 0.0
+        norm = k1 * (1.0 - b + b * built.doc_lens / avg_len) if avg_len else built.doc_lens
         idf = np.log(1.0 + (n - dfs + 0.5) / (dfs + 0.5))
-        self._impacts: npt.NDArray[np.float32] = (
-            np.repeat(idf, dfs) * term_freqs * (k1 + 1.0) / (term_freqs + norm[self._postings])
-        ).astype(np.float32)
+        self._impacts: npt.NDArray[np.float32] = built.counts
+        counts_to_impacts(self._offsets, self._postings, self._impacts, idf, norm, k1)
         self._max_impact: npt.NDArray[np.float32] = (
             np.maximum.reduceat(self._impacts, self._offsets[:-1])
             if len(dfs)
