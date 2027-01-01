@@ -140,6 +140,8 @@ index.search_terms(term_ids, k=10, method="window", allowed=mask)    # document 
 - The verdict is for `window`, with the `WINDOW` and `PATH_RATIO` that were tuned on Quora. The pass rule does not change. The other methods are reported, but they do not count.
 - If the result is a failure, it is reported as a failure. A result after new tuning gets its own label, and uses other queries for the tuning.
 
+**The first MS MARCO run was interrupted (2027-01-01).** It passed for all three filters (P50 10.69, 5.20 and 3.13 times faster, no wrong result), but the laptop entered sleep 136 times while it ran. The timer does not count sleep, but the speed of the processor just after each wake is not known. The run is therefore repeated once, with the same code, queries and settings, on a laptop that stays awake. The repeat is the published result, also if it is worse, and the numbers of the first run stay here.
+
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
 
 ## Tests
