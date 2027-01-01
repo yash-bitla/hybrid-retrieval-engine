@@ -152,6 +152,27 @@ With a shared index, the check for wrong results compares all engines with the s
 
 **Final result (2027-01-01).** P50 speedups for no filter, random 10% and random 1%: MS MARCO 10.43, 4.39, 2.62 (pass, pass, pass), Quora 3.17, 2.45, 1.94 (pass, pass, **fail**). No wrong result, and the laptop did not sleep.
 
+### Change: choose the lookup in each window (rule written 2027-01-01, before any measurement)
+
+**Problem.** With the random 1% filter on MS MARCO, `window` looks up each allowed document (P50 3.911 ms), while `window_scan` takes 2.351 ms. The switch compares the number of lookups with all postings of the query. The window search skips most postings of a large collection, so the switch overestimates its cost there. The switch also counts the allowed documents first. With the random 10% filter, `window` therefore takes 2.334 ms and `window_scan` 2.081 ms.
+
+**Candidates.**
+
+- A: keep one switch for each query, with a better cost estimate.
+- B: no switch for the query. In each window that the search visits, compare the allowed documents there with the postings there. Look up the allowed documents if that is cheaper.
+
+**Tuning.** Only on the 500 tuning queries of each collection, which the comparison does not use, and with random filters from another seed (10%, 3%, 1%, 0.3%), no filter and the block. Take B if its P50 and its mean are at most 5% above the faster of `window_scan` and `allowed_scan` (before the change), for every filter on both collections. If B fails, test A in the same way. If both fail, the code does not change.
+
+**Final run.** One run for each collection, with the queries and the two bm25s settings of the published runs. The speedups against bm25s are compared, because they depend less on the state of the laptop. The change is a success if all of these are true:
+
+- MS MARCO, random 1%: the P50 speedup is at least 4.14, which is that of `window_scan` in the published run (4.35), less 5%.
+- No filter on either collection has a P50 or P95 speedup more than 5% below the published one.
+- No wrong result.
+
+The rule against bm25s (2 times at P50) does not change, and its result is reported for each filter, also if Quora fails again.
+
+The weak point was found with the benchmark queries, so they are not fully unseen for this change. The choice between A and B and every constant come from the tuning queries.
+
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
 
 ## Tests
