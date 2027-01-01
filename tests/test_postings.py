@@ -42,7 +42,7 @@ def test_stream_with_wrong_length_raises() -> None:
 
 
 def test_build_memory_is_small() -> None:
-    """Python lists for each term need about 55 bytes per posting. Arrays need under 25."""
+    """Python lists for each term need about 40 bytes per posting. Arrays need under 25."""
     rng = random.Random(0)
     vocab = [f"w{i}" for i in range(2000)]
     n = 4000
