@@ -8,7 +8,7 @@ The common advice is "add hybrid search and a reranker". This project tests each
 - **Rank fusion (RRF) is not better than dense alone.** It is equal on one dataset and significantly worse on the other.
 - **Weighted fusion with a tuned weight is better than dense**, on both datasets, by a small margin (0.02 and 0.01).
 - **Neither cross-encoder reranker is worth its cost** on the dataset where it was tested: the small one takes 6 to 40 times the latency and the large one 28 to 237 times, for no significant gain.
-- **The BM25 search is 2.6 to 10.4 times faster than bm25s on 8.8 million MS MARCO passages** (P50, top 10), with the same top 10 scores, with and without a random filter. On 522,931 Quora questions it is 1.9 to 3.2 times faster, and one filter misses the target of 2 times. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
+- **The BM25 search is 7.3 to 13.3 times faster than bm25s on 8.8 million MS MARCO passages** (P50, top 10), with the same top 10 scores, with and without a random filter. On 522,931 Quora questions it is 2.5 to 3.2 times faster. Details and limits are in [BM25: against bm25s](#bm25-against-bm25s).
 - **MaxScore pruning alone is 2.5 to 9.6 times faster than a NumPy search** (P50, top 10), but its slow queries (P95) are slower than those of bm25s.
 - **Approximate search (HNSW) is not worth it at 57,000 documents.** It makes the vector search 4.5 times faster and the whole query 13% faster, because the query encoder dominates.
 
@@ -129,26 +129,26 @@ The [rule](docs/design/stage-1-bm25.md) was fixed before the first run: with no 
 
 | Documents | Filter | bm25s P50 / P95 ms | Window search P50 / P95 ms | P50 speedup | P95 speedup | Mean speedup, batch | Pass |
 |---|---|---:|---:|---:|---:|---:|---|
-| MS MARCO | none | 9.413 / 17.946 | 0.903 / 3.116 | 10.43 | 5.76 | 8.38 | yes |
-|  | random 10% | 10.237 / 18.757 | 2.334 / 4.265 | 4.39 | 4.40 | 4.52 | yes |
-|  | random 1% | 10.229 / 18.736 | 3.911 / 6.111 | 2.62 | 3.07 | 2.86 | yes |
-|  | one block, 1% | 10.233 / 18.740 | 1.698 / 2.106 | 6.03 | 8.90 | 6.53 |  |
-| Quora | none | 0.572 / 0.778 | 0.181 / 0.448 | 3.17 | 1.74 | 2.72 | yes |
-|  | random 10% | 0.618 / 0.830 | 0.252 / 0.560 | 2.45 | 1.48 | 2.11 | yes |
-|  | random 1% | 0.620 / 0.836 | 0.320 / 0.540 | 1.94 | 1.55 | 1.83 | **no** |
-|  | one block, 1% | 0.622 / 0.832 | 0.136 / 0.200 | 4.56 | 4.16 | 4.38 |  |
+| MS MARCO | none | 9.642 / 18.237 | 0.724 / 3.193 | 13.32 | 5.71 | 9.92 | yes |
+|  | random 10% | 10.504 / 19.130 | 1.179 / 3.168 | 8.91 | 6.04 | 8.05 | yes |
+|  | random 1% | 10.398 / 18.891 | 1.430 / 3.805 | 7.27 | 4.96 | 6.57 | yes |
+|  | one block, 1% | 10.543 / 19.234 | 0.578 / 1.010 | 18.23 | 19.04 | 18.34 |  |
+| Quora | none | 0.578 / 0.790 | 0.178 / 0.484 | 3.25 | 1.63 | 2.63 | yes |
+|  | random 10% | 0.626 / 0.836 | 0.200 / 0.542 | 3.12 | 1.54 | 2.57 | yes |
+|  | random 1% | 0.622 / 0.840 | 0.253 / 0.537 | 2.46 | 1.56 | 2.21 | yes |
+|  | one block, 1% | 0.622 / 0.829 | 0.069 / 0.103 | 8.97 | 8.04 | 8.80 |  |
 
-- **MS MARCO passes for all three filters. Quora passes for two, and fails for the random 1% filter** (1.94 times). Every top 10 had the correct scores. Where documents tie for the last place, the engines can return different ones.
-- **Correction (2027-01-01).** An earlier version of this page said that Quora passes for the random 1% filter, with 2.08 times. That run used only the setting of bm25s that is slower with a filter.
-- **bm25s reads every posting of the query terms. The window search reads 1.2% of them** on MS MARCO with no filter, and 6.8% on Quora.
-- **The gain is smaller for slow queries.** P95 is 3.07 to 5.76 times faster on MS MARCO, and 1.48 to 1.74 times on Quora.
-- **The switch for small filters does not fit MS MARCO.** With the random 1% filter, the search looks up each allowed document (3.911 ms). Its other path takes 2.351 ms. The switch was tuned on Quora, and it was not changed after this result.
-- **Plain MaxScore fails the rule on Quora.** With no filter its P50 is 1.42 times faster than bm25s, but its P95 is 3.1 to 4.8 times slower across the three filters. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
-- **The index is slightly larger.** On Quora its arrays take 48.7 MB, against 46.6 MB for bm25s, and it builds in 2.1 s, against 4.9 s. On MS MARCO they take 2.91 GB, and the run needed 5.8 GB of memory at its peak.
+- **Both collections pass for all three filters.** Every top 10 had the correct scores. Where documents tie for the last place, the engines can return different ones.
+- **Two changes on 2027-01-01.** The first version of this comparison used only the setting of bm25s that is slower with a filter. Against the faster one, Quora failed for the random 1% filter (1.94 times). Then the search itself changed: it now decides in each window if it looks up the allowed documents. These benchmark queries showed the weak point, but the change was designed and tuned on other queries.
+- **One number became worse.** With no filter on Quora, the P95 speedup went from 1.74 to 1.63. That is just outside the limit of 5% that was set for the change. In 60 paired repetitions on other queries, the new P95 was 1.7% slower and the new P50 7.7% faster.
+- **bm25s reads every posting of the query terms. The window search reads 1.0% of them** on MS MARCO with no filter, and 6.0% on Quora.
+- **The gain is smaller for slow queries.** P95 is 4.96 to 6.04 times faster on MS MARCO, and 1.54 to 1.63 times on Quora.
+- **Plain MaxScore fails the rule on Quora.** With no filter its P50 is 1.34 times faster than bm25s, but its P95 is 3.2 to 4.8 times slower across the three filters. The speedups in the next section are against a NumPy search, which is a much weaker baseline than bm25s.
+- **The index is slightly larger.** On Quora its arrays take 48.7 MB, against 46.6 MB for bm25s, and it builds in 2.5 s, against 5.1 s. On MS MARCO they take 2.91 GB, and the run needed 5.9 GB of memory at its peak.
 - **On MS MARCO, both engines search the same index.** From its memory use on Quora, we estimate that the build of bm25s would need about 41 GB there. The laptop has 18 GB, so the build time is not compared. On Quora, the speed of bm25s was the same on a shared index and on its own.
 - **The block filter was not part of the rule.** The window search skips windows with no allowed document. bm25s scores every document first, and then applies the filter.
 
-The search divides the documents into windows of 8,192. Each term has a limit in each window: the most that it can add to a score there. Windows are visited from the highest sum of limits to the lowest, and the search stops when no window that is left can change the top 10. For a small filter, it looks up only the allowed documents. The window size and the switch between the two paths were tuned on 500 other Quora queries.
+The search divides the documents into windows of 8,192. Each term has a limit in each window: the most that it can add to a score there. Windows are visited from the highest sum of limits to the lowest, and the search stops when no window that is left can change the top 10. In a window where the filter allows few documents, it looks up only those. The window size was tuned on 500 other Quora queries, and the cost of a lookup on 500 other queries of each collection.
 
 ### BM25: MaxScore pruning
 
@@ -196,7 +196,7 @@ The full sweep (two values of M, six of efSearch) is in [`fiqa-ann.md`](benchmar
 
 - **`BM25Index`** is an inverted index stored as three flat arrays (posting offsets, document indexes, impacts). The BM25 formula is fully evaluated at build time, so a query only adds stored impacts. The tests check every score against a brute-force implementation of the formula.
 - **`daat_topk`** is the document-at-a-time search with MaxScore, compiled with Numba. The tests check that it returns the exhaustive top k for 50 random queries at k = 1, 10 and 100.
-- **`window_topk`** and **`allowed_topk`** are the two paths of `method="window"`: MaxScore on windows of documents, and a lookup of each allowed document. The tests check both against brute force for many filters, values of k and window sizes.
+- **`window_topk`** is `method="window"`: MaxScore on windows of documents, with a lookup of the allowed documents where a filter allows few. The tests check it against brute force for many filters, values of k and window sizes.
 - **`DenseIndex`** is exact cosine search: one matrix-vector product over all document embeddings. **`HnswIndex`** is the approximate version, a thin wrapper over FAISS.
 - **`rrf`** and **`weighted`** fuse rankings. RRF uses ranks only. `weighted` rescales each retriever's scores to [0, 1] and takes a weighted sum.
 - **`Reranker`** rescores the top `depth` candidates of any retriever with an injected scoring function. Candidates below `depth` keep their first-stage order.
@@ -239,9 +239,9 @@ python -m benchmarks.rerank --dataset scifact   # about 35 minutes on a laptop G
 python -m benchmarks.plot --dataset scifact
 python -m benchmarks.pruning --datasets scifact fiqa quora
 python -m benchmarks.ann --dataset fiqa
-python -m benchmarks.compare_bm25s --dataset quora --methods maxscore window_scan allowed_scan window   # about 3 minutes
+python -m benchmarks.compare_bm25s --dataset quora --methods maxscore window   # about 3 minutes
 # About 30 minutes, 6 GB of memory and a download of 1.08 GB
-python -m benchmarks.compare_bm25s --dataset msmarco --split dev --query-seed 0 --shared-index --methods window_scan allowed_scan window
+python -m benchmarks.compare_bm25s --dataset msmarco --split dev --query-seed 0 --shared-index --methods window
 ```
 
 ## Development

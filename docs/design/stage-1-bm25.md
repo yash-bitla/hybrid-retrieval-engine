@@ -1,6 +1,6 @@
 # Stage 1 design: BM25 search that is faster than bm25s, with filters
 
-Date: 2026-12-31. Status: approved 2026-12-31, built. Passed on MS MARCO. On Quora, the random 1% filter failed after a correction on 2027-01-01.
+Date: 2026-12-31. Status: approved 2026-12-31, built. Passed on MS MARCO. On Quora, the random 1% filter failed after a correction on 2027-01-01. After a change of the search on the same day, both collections pass.
 
 ## Intent
 
@@ -153,6 +153,51 @@ With a shared index, the check for wrong results compares all engines with the s
 **Final result (2027-01-01).** P50 speedups for no filter, random 10% and random 1%: MS MARCO 10.43, 4.39, 2.62 (pass, pass, pass), Quora 3.17, 2.45, 1.94 (pass, pass, **fail**). No wrong result, and the laptop did not sleep.
 
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
+
+### Change: choose the lookup in each window (rule written 2027-01-01, before any measurement)
+
+**Problem.** With the random 1% filter on MS MARCO, `window` looks up each allowed document (P50 3.911 ms), while `window_scan` takes 2.351 ms. The switch compares the number of lookups with all postings of the query. The window search skips most postings of a large collection, so the switch overestimates its cost there. The switch also counts the allowed documents first. With the random 10% filter, `window` therefore takes 2.334 ms and `window_scan` 2.081 ms.
+
+**Candidates.**
+
+- A: keep one switch for each query, with a better cost estimate.
+- B: no switch for the query. In each window that the search visits, compare the allowed documents there with the postings there. Look up the allowed documents if that is cheaper.
+
+**Tuning.** Only on the 500 tuning queries of each collection, which the comparison does not use, and with random filters from another seed (10%, 3%, 1%, 0.3%), no filter and the block. Take B if its P50 and its mean are at most 5% above the faster of `window_scan` and `allowed_scan` (before the change), for every filter on both collections. If B fails, test A in the same way. If both fail, the code does not change.
+
+**Final run.** One run for each collection, with the queries and the two bm25s settings of the published runs. The speedups against bm25s are compared, because they depend less on the state of the laptop. The change is a success if all of these are true:
+
+- MS MARCO, random 1%: the P50 speedup is at least 4.14, which is that of `window_scan` in the published run (4.35), less 5%.
+- No filter on either collection has a P50 or P95 speedup more than 5% below the published one.
+- No wrong result.
+
+The rule against bm25s (2 times at P50) does not change, and its result is reported for each filter, also if Quora fails again.
+
+The weak point was found with the benchmark queries, so they are not fully unseen for this change. The choice between A and B and every constant come from the tuning queries.
+
+**Tuning result (2027-01-01).** B passes, so A was not built. The time of B, divided by the faster of the two old paths, on the 500 tuning queries of each collection:
+
+| Filter | Quora P50 | Quora mean | MS MARCO P50 | MS MARCO mean |
+|---|---:|---:|---:|---:|
+| none | 0.89 | 0.93 | 0.85 | 0.84 |
+| random 10% | 0.79 | 0.82 | 0.52 | 0.58 |
+| random 3% | 0.81 | 0.83 | 0.46 | 0.49 |
+| random 1% | 0.77 | 0.80 | 0.56 | 0.61 |
+| random 0.3% | 1.01 | 1.03 | 0.68 | 0.73 |
+| block 1% | 0.57 | 0.57 | 0.37 | 0.39 |
+
+- The first versions of B failed for the random 0.3% filter on Quora. Three improvements followed, all measured on the tuning queries: the flags of the filter are read as bytes, the cost of clearing the scores counts in the choice, and one search finds the first document of a term instead of two.
+- The reading of the flags was a large hidden cost of every filtered query, so a part of the gain does not come from the new choice.
+- The rule did not include P95. For the random 0.3% filter on Quora, P95 is 0.356 ms, and it was 0.323 ms with the old switch.
+- B is also faster than both old paths with 0.01% and with 10 allowed documents. `allowed_scan`, `window_scan` and `PATH_RATIO` are therefore removed. If no document is allowed, B needs 0.48 ms on MS MARCO, and the fastest old path 0.26 ms.
+
+**Final result (2027-01-01, commit `3c28b42`, on battery, no sleep).** One of the three conditions failed by a small margin:
+
+- MS MARCO, random 1%: the P50 speedup is 7.27 (limit 4.14). **Pass.**
+- At most 5% below the published P50 and P95 speedups: true for 15 of 16 values. With no filter on Quora, the P95 speedup is 1.63, and it was 1.74 (6.1% lower). **Fail.** In 60 paired repetitions on the tuning queries, the new P95 was 1.7% slower and the new P50 7.7% faster, so most of the difference is probably variation between runs.
+- No wrong result. **Pass.**
+
+The change stays, because the loss is small and the other gains are large. That is a decision after the result, not a pass of the rule. Against bm25s, both collections now pass the 2 times rule for all three filters: MS MARCO 13.32, 8.91 and 7.27, Quora 3.25, 3.12 and 2.46.
 
 ## Tests
 
