@@ -1,6 +1,6 @@
 # Stage 1 design: BM25 search that is faster than bm25s, with filters
 
-Date: 2026-12-31. Status: approved 2026-12-31, built, passed on Quora.
+Date: 2026-12-31. Status: approved 2026-12-31, built. Passed on MS MARCO. On Quora, the random 1% filter failed after a correction on 2027-01-01.
 
 ## Intent
 
@@ -149,6 +149,8 @@ index.search_terms(term_ids, k=10, method="window", allowed=mask)    # document 
 - Quora and MS MARCO both run again under this rule. The results replace the old ones, also where a pass becomes a failure. The speedups of the first MS MARCO run are against the slower setting.
 
 With a shared index, the check for wrong results compares all engines with the same postings. It cannot find an error in the index builder. The evidence for the builder is that its index is bit-identical to that of the old builder on Quora and on random collections. It was not compared at the size of MS MARCO.
+
+**Final result (2027-01-01).** P50 speedups for no filter, random 10% and random 1%: MS MARCO 10.43, 4.39, 2.62 (pass, pass, pass), Quora 3.17, 2.45, 1.94 (pass, pass, **fail**). No wrong result, and the laptop did not sleep.
 
 If the baseline in step 1 already passes, do not build the window search for Quora. Report the result and decide again.
 
