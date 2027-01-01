@@ -9,6 +9,10 @@ BLOCK_SIZE = 128
 SHORT_LIST = 2048
 # One lookup costs about as much as adding this many postings.
 LOOKUP_COST = 4
+# The same, when the lookups replace the essential lists of a window.
+ESSENTIAL_LOOKUP_COST = 8
+# Adding one posting costs about as much as clearing this many scores.
+CLEARED_PER_POSTING = 16
 
 
 @njit(cache=True)  # type: ignore[untyped-decorator]
@@ -128,12 +132,35 @@ def _window_limits(
 
 
 @njit(cache=True)  # type: ignore[untyped-decorator]
-def _any(flags: npt.NDArray[np.bool_]) -> bool:
-    """Is any flag set? No early exit, so the compiler can use SIMD instructions."""
-    found = np.uint8(0)
-    for flag in flags:
-        found |= np.uint8(flag)
-    return bool(found)
+def _copy_flags(source: npt.NDArray[np.bool_], out: npt.NDArray[np.bool_]) -> int:
+    """Copy the flags to the start of `out`, clear the rest, and return how many are set.
+
+    Both arrays are read as bytes, because Numba has no SIMD code for boolean arrays.
+    """
+    a, b = source.view(np.uint8), out.view(np.uint8)
+    for i in range(len(a)):
+        b[i] = a[i]
+    b[len(a) :] = 0
+    total = 0
+    for flag in b:
+        total += flag
+    return total
+
+
+@njit(cache=True)  # type: ignore[untyped-decorator]
+def _set_slots(flags: npt.NDArray[np.bool_], out: npt.NDArray[np.int64]) -> int:
+    """Write the positions of the set flags to `out`, ascending, and return how many.
+
+    Looks at eight flags at a time, because most groups are empty when few flags are set.
+    `len(flags)` must be a multiple of 8, and `out` needs one more place than set flags.
+    """
+    n = 0
+    for i, word in enumerate(flags.view(np.uint64)):
+        if word != 0:
+            for slot in range(8 * i, 8 * i + 8):
+                out[n] = slot
+                n += flags[slot]
+    return n
 
 
 @njit(cache=True)  # type: ignore[untyped-decorator]
@@ -165,6 +192,10 @@ def window_topk(
     candidates. Then each non-essential term is added, from the largest limit to the
     smallest, and candidates that can no longer reach theta are dropped after each one.
 
+    With a filter, a window with no allowed document is skipped. In a window with few of
+    them, all allowed documents are the candidates, and no term is essential. Each term is
+    then looked up, which skips most of its postings.
+
     Windows are not in document order, so ties are decided by the document index. A
     document is dropped only when it is strictly below theta. The order of addition can
     differ between windows. A float64 has 29 more bits than the float32 impacts, so
@@ -185,6 +216,7 @@ def window_topk(
     acc = np.zeros(window, dtype=np.float64)
     touched = np.empty(window + 1, dtype=np.int64)
     cand = np.empty(window + 1, dtype=np.int64)
+    flags = np.zeros((window + 7) // 8 * 8, dtype=np.bool_)  # `allowed` in one window
 
     top_scores = np.full(k, -np.inf)
     top_docs = np.full(k, -1, dtype=np.int32)
@@ -198,7 +230,8 @@ def window_topk(
             break
         lo = w * window
         hi = min(lo + window, num_docs)
-        if len(allowed) > 0 and not _any(allowed[lo:hi]):
+        num_allowed = _copy_flags(allowed[lo:hi], flags) if len(allowed) > 0 else hi - lo
+        if num_allowed == 0:
             continue
 
         # Insertion sort of the terms by their limit in this window.
@@ -218,8 +251,19 @@ def window_topk(
             if running < theta:
                 first = a + 1
 
-        # Essential terms. `touched` collects each slot when its score leaves 0.
         num_touched = 0
+        if len(allowed) > 0:
+            lookups, length = 0, 0
+            for a in range(first, m):
+                i = order[a]
+                lookups += num_allowed * (limit[i] > 0.0)
+                length += stop[w, i] - start[w, i]
+            if lookups * ESSENTIAL_LOOKUP_COST < length:
+                # Few allowed documents: they are the candidates, and no term is essential.
+                first = m
+                num_touched = _set_slots(flags, touched)
+
+        # Essential terms. `touched` collects each slot when its score leaves 0.
         for a in range(first, m):
             i = order[a]
             if limit[i] == 0.0:
@@ -240,7 +284,7 @@ def window_topk(
             for j in range(num_touched):
                 slot = touched[j]
                 cand[n] = slot
-                n += (acc[slot] + rest >= theta) & allowed[lo + slot]
+                n += (acc[slot] + rest >= theta) & flags[slot]
         else:
             for j in range(num_touched):
                 slot = touched[j]
@@ -254,10 +298,12 @@ def window_topk(
             i = order[a]
             if limit[i] == 0.0:
                 break
-            pos = _seek(postings, start[w, i], stop[w, i], lo)
-            begin, last = pos, stop[w, i]
-            if n * LOOKUP_COST > last - pos:
+            pos, last = start[w, i], stop[w, i]
+            clearing = 0 if dirty else window // CLEARED_PER_POSTING
+            if n * LOOKUP_COST > last - pos + clearing:
                 # Many candidates: adding the whole list is cheaper than the lookups.
+                pos = _seek(postings, pos, last, lo)
+                begin = pos
                 while pos < last and postings[pos] < hi:
                     acc[postings[pos] - lo] += impacts[pos]
                     pos += 1
@@ -268,7 +314,7 @@ def window_topk(
                 for j in range(n):
                     slot = cand[j]
                     if slot < previous:  # candidates are ascending within each term only
-                        pos = begin
+                        pos = start[w, i]
                     previous = slot
                     pos = _seek(postings, pos, last, lo + slot)
                     if pos < last and postings[pos] == lo + slot:
@@ -285,6 +331,8 @@ def window_topk(
         for j in range(n):
             score = acc[cand[j]]
             doc = lo + cand[j]
+            if score == 0.0:  # an allowed document that matches no term
+                continue
             if size < k:
                 top_scores[size], top_docs[size] = score, doc
                 size += 1
@@ -301,61 +349,6 @@ def window_topk(
         else:
             for j in range(num_touched):
                 acc[touched[j]] = 0.0
-
-    docs, scores = _best_first(top_docs[:size], top_scores[:size])
-    return docs, scores, scored
-
-
-@njit(cache=True)  # type: ignore[untyped-decorator]
-def allowed_topk(
-    offsets: npt.NDArray[np.int64],
-    postings: npt.NDArray[np.int32],
-    impacts: npt.NDArray[np.float32],
-    max_impact: npt.NDArray[np.float32],
-    terms: npt.NDArray[np.int64],
-    k: int,
-    allowed_docs: npt.NDArray[np.int64],
-) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64], int]:
-    """Exact top-k by looking up each allowed document. Good when few documents are allowed.
-
-    `allowed_docs` holds the allowed document indexes, ascending. Terms are looked up from
-    the largest possible impact to the smallest. A document is dropped as soon as the
-    terms that are left cannot lift it above the k-th best score.
-    """
-    terms = terms[np.argsort(max_impact[terms])]
-    m = len(terms)
-    prefix = np.cumsum(max_impact[terms].astype(np.float64))
-    cur = offsets[terms].copy()
-    end = offsets[terms + 1]
-
-    top_scores = np.full(k, -np.inf)
-    top_docs = np.full(k, -1, dtype=np.int32)
-    size = 0
-    worst = 0
-    theta = 0.0  # a document that matches no term is not a result
-    scored = 0
-
-    for doc in allowed_docs:
-        score = 0.0
-        alive = True
-        for i in range(m - 1, -1, -1):
-            if score + prefix[i] <= theta:
-                alive = False
-                break
-            cur[i] = _seek(postings, cur[i], end[i], doc)
-            if cur[i] < end[i] and postings[cur[i]] == doc:
-                score += impacts[cur[i]]
-                scored += 1
-        if not alive or score <= theta:
-            continue
-        if size < k:
-            top_scores[size], top_docs[size] = score, doc
-            size += 1
-        else:
-            top_scores[worst], top_docs[worst] = score, doc
-        if size == k:
-            worst = _worst(top_scores, top_docs)
-            theta = top_scores[worst]
 
     docs, scores = _best_first(top_docs[:size], top_scores[:size])
     return docs, scores, scored

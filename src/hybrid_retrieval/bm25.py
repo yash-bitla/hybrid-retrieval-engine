@@ -7,9 +7,9 @@ import numpy.typing as npt
 from hybrid_retrieval.maxscore import daat_topk
 from hybrid_retrieval.postings import build_postings, counts_to_impacts
 from hybrid_retrieval.tokenizer import tokenize
-from hybrid_retrieval.window_search import allowed_topk, build_blocks, window_topk
+from hybrid_retrieval.window_search import build_blocks, window_topk
 
-Method = Literal["exhaustive", "daat", "maxscore", "window_scan", "allowed_scan", "window"]
+Method = Literal["exhaustive", "daat", "maxscore", "window"]
 Mask = npt.NDArray[np.bool_]
 
 _METHODS = frozenset(get_args(Method))
@@ -34,10 +34,8 @@ class BM25Index:
     `texts` is read once, so it can be a generator that reads from disk.
     """
 
-    # Documents per window in the "window_scan" search.
+    # Documents per window in the "window" search.
     WINDOW = 8192
-    # "window" uses "allowed_scan" when allowed documents x terms < PATH_RATIO x postings.
-    PATH_RATIO = 0.15
 
     def __init__(
         self,
@@ -118,10 +116,9 @@ class BM25Index:
         "daat" scores every posting in compiled code, one document at a time.
         "maxscore" is "daat" plus MaxScore pruning: it returns the same top k but skips
         documents that cannot reach it.
-        "window_scan" is MaxScore on windows of documents, with limits per block of postings.
-        "allowed_scan" looks up each allowed document, and needs a filter.
-        "window" selects one of the last two for each query. It is the fast choice for a
-        small k, such as 10. Its cost grows with k, so use "exhaustive" for a k in the thousands.
+        "window" is MaxScore on windows of documents, with limits per block of postings. Where
+        a filter allows few documents, it looks them up. It is the fast choice for a small k,
+        such as 10. Its cost grows with k, so use "exhaustive" for a k in the thousands.
 
         `allowed` is an optional filter: one flag per document, in index order. Only
         documents whose flag is True can be returned.
@@ -149,8 +146,6 @@ class BM25Index:
 
         if method not in _METHODS:
             raise ValueError(f"unknown method: {method}")
-        if method == "allowed_scan" and allowed is None:
-            raise ValueError("allowed_scan needs a filter")
 
         self.last_postings_scored = 0
         k = min(k, len(self.doc_ids))
@@ -170,16 +165,6 @@ class BM25Index:
             return top.astype(np.int32), acc[top].astype(np.float64)
 
         if method == "window":
-            work = np.count_nonzero(mask) * len(terms)
-            few = len(mask) > 0 and work < self.PATH_RATIO * self._num_postings(terms)
-            method = "allowed_scan" if few else "window_scan"
-        if method == "allowed_scan":
-            docs, scores, self.last_postings_scored = allowed_topk(
-                self._offsets, self._postings, self._impacts, self._max_impact,
-                terms, k, np.flatnonzero(mask),
-            )
-            return docs, scores
-        if method == "window_scan":
             docs, scores, self.last_postings_scored = window_topk(
                 self._offsets, self._postings, self._impacts,
                 self._block_offsets, self._block_last, self._block_max,

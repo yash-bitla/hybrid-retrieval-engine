@@ -2,14 +2,14 @@
 
     python -m benchmarks.compare_bm25s --dataset quora --methods maxscore
 
-`--tune` prints the times that WINDOW and PATH_RATIO in BM25Index are chosen from. It
-uses queries that the comparison does not use, and it does not run bm25s.
+`--tune` prints the times that BM25Index.WINDOW is chosen from. It uses queries that the
+comparison does not use, and it does not run bm25s.
 
 `--shared-index` is for a collection that is too large to index twice. It reads the texts
 as a stream, and bm25s searches the postings and scores that this repo's index holds:
 
     python -m benchmarks.compare_bm25s --dataset msmarco --split dev --query-seed 0 \\
-        --shared-index --methods window_scan allowed_scan window
+        --shared-index --methods window
 
 bm25s runs in two settings, and the speedups are against the faster one for each filter.
 
@@ -181,12 +181,10 @@ def summarize(passes: list[npt.NDArray[np.float64]]) -> dict[str, float]:
 
 def tune(index: BM25Index, queries: list[str]) -> None:
     terms = [index.term_ids(q) for q in queries]
-    postings = np.array([index.num_postings(q) for q in queries])
-    lengths = np.array([len(t) for t in terms])
 
-    def fastest(method: Method, mask: Mask | None) -> npt.NDArray[np.float64]:
+    def fastest(mask: Mask | None) -> npt.NDArray[np.float64]:
         def search(i: int, _: str) -> Result:
-            return index.search_terms(terms[i], K, method, mask)
+            return index.search_terms(terms[i], K, "window", mask)
 
         one_pass(search, len(terms), "")
         passes = [one_pass(search, len(terms), "") for _ in range(3)]
@@ -196,24 +194,14 @@ def tune(index: BM25Index, queries: list[str]) -> None:
         p50, p95 = np.percentile(ms, [50, 95])
         print(f"{label}: P50 {p50:.3f} P95 {p95:.3f} mean {ms.mean():.3f}", flush=True)
 
-    masks = {s: np.random.default_rng(1).random(len(index)) < s for s in [0.1, 0.03, 0.01, 0.003]}
+    masks = {s: np.random.default_rng(1).random(len(index)) < s for s in [0.1, 0.01, 0.003]}
     default = index.WINDOW
     for window in [1024, 2048, 4096, 8192, 16384]:
         index.WINDOW = window
-        show(f"window {window}, no filter", fastest("window_scan", None))
-        show(f"window {window}, random 10%", fastest("window_scan", masks[0.1]))
+        show(f"window {window}, no filter", fastest(None))
+        for share, mask in masks.items():
+            show(f"window {window}, random {share:.1%}", fastest(mask))
     index.WINDOW = default
-
-    ratios, window_ms, allowed_ms = [], [], []
-    for share, mask in masks.items():
-        window_ms.append(fastest("window_scan", mask))
-        allowed_ms.append(fastest("allowed_scan", mask))
-        ratios.append(mask.sum() * lengths / postings)
-        show(f"window_scan, random {share:.1%}", window_ms[-1])
-        show(f"allowed_scan, random {share:.1%}", allowed_ms[-1])
-    ratio, by_window, by_allowed = map(np.concatenate, (ratios, window_ms, allowed_ms))
-    for limit in [0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, np.inf]:
-        show(f"PATH_RATIO {limit}, all filters", np.where(ratio < limit, by_allowed, by_window))
 
 
 def main() -> None:
@@ -283,15 +271,12 @@ def main() -> None:
     def our_search(method: Method) -> Search:
         return lambda i, name: index.search_terms(our_terms[i], K, method, filters[name])
 
-    all_engines = {name: rival_search(retrieve) for name, retrieve in rivals.items()}
-    all_engines |= {m: our_search(m) for m in args.methods}
+    engines: dict[str, Search] = {name: rival_search(retrieve) for name, retrieve in rivals.items()}
+    engines |= {m: our_search(m) for m in args.methods}
     print(f"{args.dataset}: {n:,} documents, {len(queries)} queries of {len(asked)}", flush=True)
 
     rows = []
     for name, mask in filters.items():
-        # "allowed_scan" exists only with a filter.
-        engines = {e: s for e, s in all_engines.items() if mask is not None or e != "allowed_scan"}
-
         # Correctness, which is also the untimed first run that compiles the code.
         wrong = dict.fromkeys(engines, 0)
         scored = dict.fromkeys(engines, 0)
@@ -377,7 +362,6 @@ def main() -> None:
         "documents": n,
         "postings": len(index._postings),
         "window": index.WINDOW,
-        "path_ratio": index.PATH_RATIO,
         "queries": len(queries),
         "queries_without_known_term": len(asked) - len(queries),
         "k": K,
